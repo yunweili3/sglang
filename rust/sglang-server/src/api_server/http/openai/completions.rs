@@ -33,6 +33,7 @@ use crate::message::response::ChunkExtras;
 use crate::message::sampling::SamplingParams;
 use crate::message::types::{OneOrMany, TokenIds};
 use crate::utils::response::sse_response;
+use sglang_processor::openai::OpenAiTokenizer;
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new().declared_route("/v1/completions", post(completions))
@@ -269,6 +270,7 @@ async fn completions(
             include_usage,
             continuous_usage,
             state.server_args.enable_cache_report,
+            logprob_pieces(&state),
         )
         .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
         sse_response(s)
@@ -282,9 +284,15 @@ async fn completions(
             request.logprobs.is_some(),
             return_token_ids,
             state.server_args.enable_cache_report,
+            logprob_pieces(&state),
         )
         .await
     }
+}
+
+/// The tokenizer pieces that recover a fragment token's bytes for logprobs.
+fn logprob_pieces(state: &AppState) -> Option<Arc<dyn OpenAiTokenizer>> {
+    state.openai_chat.as_ref().map(|chat| chat.pieces())
 }
 
 /// Decode a token-id prompt back to text for `echo=true`, via a
@@ -420,6 +428,7 @@ pub(super) async fn unary_completion(
     want_logprobs: bool,
     return_token_ids: bool,
     cache_report: bool,
+    pieces: Option<Arc<dyn OpenAiTokenizer>>,
 ) -> Response {
     // Every request is already submitted, so draining in choice order does not
     // serialize generation. The non-streaming native path sends one terminal
@@ -457,7 +466,7 @@ pub(super) async fn unary_completion(
                 output.text.clone()
             },
             &output,
-            want_logprobs,
+            want_logprobs.then_some(pieces.as_deref()),
             echo,
             return_token_ids,
             true,
@@ -498,7 +507,7 @@ fn completion_choice(
     index: usize,
     text: String,
     output: &CoreOutput,
-    want_logprobs: bool,
+    logprobs: Option<Option<&dyn OpenAiTokenizer>>,
     include_input_logprobs: bool,
     return_token_ids: bool,
     first: bool,
@@ -526,8 +535,9 @@ fn completion_choice(
         Choice {
             text,
             index: u32::try_from(index).unwrap_or(u32::MAX),
-            logprobs: want_logprobs
-                .then(|| completion_logprobs(output.extras.as_deref(), include_input_logprobs)),
+            logprobs: logprobs.map(|pieces| {
+                completion_logprobs(output.extras.as_deref(), include_input_logprobs, pieces)
+            }),
             finish_reason,
         },
         ChoiceExtensions {
@@ -606,6 +616,7 @@ pub(super) fn completion_event_stream(
     include_usage: bool,
     continuous_usage: bool,
     cache_report: bool,
+    pieces: Option<Arc<dyn OpenAiTokenizer>>,
 ) -> impl futures::Stream<Item = String> {
     async_stream::stream! {
         let count = submitted.len();
@@ -665,7 +676,7 @@ pub(super) fn completion_event_stream(
                 index,
                 text,
                 &output,
-                want_logprobs,
+                want_logprobs.then_some(pieces.as_deref()),
                 echo && first,
                 return_token_ids,
                 first,
@@ -742,7 +753,11 @@ pub(super) fn completion_usage(
     }
 }
 
-pub(super) fn completion_logprobs(extras: Option<&ChunkExtras>, include_input: bool) -> Logprobs {
+pub(super) fn completion_logprobs(
+    extras: Option<&ChunkExtras>,
+    include_input: bool,
+    pieces: Option<&dyn OpenAiTokenizer>,
+) -> Logprobs {
     let mut result = Logprobs {
         tokens: Vec::new(),
         token_logprobs: Vec::new(),
@@ -758,6 +773,7 @@ pub(super) fn completion_logprobs(extras: Option<&ChunkExtras>, include_input: b
             &extras.in_lp_val,
             &extras.in_lp_idx,
             &extras.in_lp_txt,
+            pieces,
         );
         append_top_logprobs(
             &mut result,
@@ -765,6 +781,7 @@ pub(super) fn completion_logprobs(extras: Option<&ChunkExtras>, include_input: b
             |j| extras.in_top_idx.get(j),
             &extras.in_top_lens,
             &extras.in_top_txt,
+            pieces,
         );
     }
     append_selected_logprobs(
@@ -772,6 +789,7 @@ pub(super) fn completion_logprobs(extras: Option<&ChunkExtras>, include_input: b
         &extras.out_lp_val,
         &extras.out_lp_idx,
         &extras.out_lp_txt,
+        pieces,
     );
     append_top_logprobs(
         &mut result,
@@ -779,18 +797,42 @@ pub(super) fn completion_logprobs(extras: Option<&ChunkExtras>, include_input: b
         |j| extras.out_top_idx.get(j).copied(),
         &extras.out_top_lens,
         &extras.out_top_txt,
+        pieces,
     );
     result
 }
 
-fn append_selected_logprobs(result: &mut Logprobs, values: &[f32], ids: &[i32], texts: &[String]) {
+/// Python's `_lossless_token_text`: the legacy completions surface has no
+/// per-token `bytes`, so a fragment of a multi-byte character (U+FFFD in the
+/// display text, bytes that are not valid UTF-8) is rendered as latin-1, one
+/// char per raw byte. Distinct fragments then stay distinct `top_logprobs` keys.
+fn token_text(pieces: Option<&dyn OpenAiTokenizer>, id: i32, text: Option<&String>) -> String {
+    let Some(text) = text else {
+        return format!("token_id:{id}");
+    };
+    if !text.contains('\u{FFFD}') {
+        return text.clone();
+    }
+    let bytes = pieces
+        .zip(u32::try_from(id).ok())
+        .and_then(|(pieces, id)| pieces.byte_level_bytes(id));
+    match bytes {
+        Some(bytes) if std::str::from_utf8(&bytes).is_err() => {
+            bytes.into_iter().map(char::from).collect()
+        }
+        _ => text.clone(),
+    }
+}
+
+fn append_selected_logprobs(
+    result: &mut Logprobs,
+    values: &[f32],
+    ids: &[i32],
+    texts: &[String],
+    pieces: Option<&dyn OpenAiTokenizer>,
+) {
     for (index, (&value, &id)) in values.iter().zip(ids).enumerate() {
-        result.tokens.push(
-            texts
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| format!("token_id:{id}")),
-        );
+        result.tokens.push(token_text(pieces, id, texts.get(index)));
         result
             .token_logprobs
             .push((!value.is_nan()).then_some(value));
@@ -807,6 +849,7 @@ fn append_top_logprobs(
     id: impl Fn(usize) -> Option<i32>,
     lens: &[u32],
     texts: &[String],
+    pieces: Option<&dyn OpenAiTokenizer>,
 ) {
     let mut offset = 0usize;
     for &len in lens {
@@ -820,13 +863,7 @@ fn append_top_logprobs(
             let (Some(value), Some(id)) = (value(index), id(index)) else {
                 continue;
             };
-            top.insert(
-                texts
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| format!("token_id:{id}")),
-                value,
-            );
+            top.insert(token_text(pieces, id, texts.get(index)), value);
         }
         result.top_logprobs.push(serde_json::json!(top));
         offset = offset.saturating_add(len);
@@ -882,6 +919,52 @@ mod tests {
         assert_eq!(specs, [PromptSpec::TokenIds(vec![1, 2])]);
     }
 
+    /// A byte-level tokenizer whose ids 1 and 2 are the first two bytes of
+    /// 猫 (fragments) and id 3 is a whole U+FFFD character.
+    struct FragmentPieces;
+
+    impl sglang_processor::openai::OpenAiTokenizer for FragmentPieces {
+        fn decode(&self, _ids: &[u32]) -> Option<String> {
+            None
+        }
+
+        fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>> {
+            match id {
+                1 => Some(vec![0xe7]),
+                2 => Some(vec![0x8c]),
+                3 => Some("\u{FFFD}".as_bytes().to_vec()),
+                _ => None,
+            }
+        }
+    }
+
+    /// Python's `_lossless_token_text`: fragment tokens shown as U+FFFD come
+    /// back as latin-1, so two fragment candidates stay two `top_logprobs`
+    /// entries; a real U+FFFD token and a tokenizer without bytes keep the text.
+    #[test]
+    fn fragment_tokens_render_losslessly() {
+        let fffd = "\u{FFFD}".to_string();
+        let extras = ChunkExtras {
+            out_lp_val: vec![-0.5, -0.1],
+            out_lp_idx: vec![1, 3],
+            out_lp_txt: vec![fffd.clone(), fffd.clone()],
+            out_top_val: vec![-0.5, -2.0],
+            out_top_idx: vec![1, 2],
+            out_top_lens: vec![2, 0],
+            out_top_txt: vec![fffd.clone(), fffd.clone()],
+            ..Default::default()
+        };
+        let logprobs = completion_logprobs(Some(&extras), false, Some(&FragmentPieces));
+        assert_eq!(logprobs.tokens, ["\u{e7}", "\u{FFFD}"]);
+        assert_eq!(
+            logprobs.top_logprobs[0],
+            serde_json::json!({"\u{e7}": -0.5, "\u{8c}": -2.0})
+        );
+
+        let without = completion_logprobs(Some(&extras), false, None);
+        assert_eq!(without.tokens, [fffd.clone(), fffd]);
+    }
+
     #[test]
     fn zero_top_logprobs_keeps_selected_token_and_empty_top_map() {
         let extras = ChunkExtras {
@@ -891,7 +974,7 @@ mod tests {
             out_top_lens: vec![0],
             ..Default::default()
         };
-        let logprobs = completion_logprobs(Some(&extras), false);
+        let logprobs = completion_logprobs(Some(&extras), false, None);
         assert_eq!(logprobs.tokens, ["x"]);
         assert_eq!(logprobs.token_logprobs, [Some(-0.25)]);
         assert_eq!(logprobs.top_logprobs, [serde_json::Value::Null]);
@@ -942,6 +1025,7 @@ mod tests {
                 false,
                 false,
                 cache_report,
+                None,
             )
             .await;
             assert_eq!(response.status(), StatusCode::OK);
@@ -985,6 +1069,7 @@ mod tests {
                 true,
                 cache_report,
                 cache_report,
+                None,
             );
             futures::pin_mut!(stream);
             let frames: Vec<String> = stream.collect().await;

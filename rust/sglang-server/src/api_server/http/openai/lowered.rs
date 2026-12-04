@@ -61,6 +61,11 @@ impl OpenAiTokenizer for LogprobPieces {
 }
 
 impl OpenAiChat {
+    /// Token text and bytes for logprobs.
+    pub(crate) fn pieces(&self) -> Arc<dyn OpenAiTokenizer> {
+        self.pieces.clone()
+    }
+
     pub fn new(
         server_args: &ServerArgs,
         formatter: &ChatFormatter,
