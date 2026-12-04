@@ -325,5 +325,10 @@ mod tests {
         );
         assert_eq!(data[4]["delta"]["stop_reason"], "end_turn");
         assert_eq!(data[4]["usage"]["output_tokens"], 1);
+        // message_start carries the prompt's input tokens, as Python's does
+        // (it asks the chat stream for continuous usage), not 0.
+        let input = &data[0]["message"]["usage"]["input_tokens"];
+        assert!(input.as_u64().is_some_and(|n| n > 0), "{body}");
+        assert_eq!(input, &data[4]["usage"]["input_tokens"], "{body}");
     }
 }

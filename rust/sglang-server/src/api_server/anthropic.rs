@@ -768,6 +768,9 @@ impl Anthropic<'_> {
             unix_seconds_u32(),
             false,
             true,
+            // Python asks for continuous usage, so message_start carries the
+            // prompt's real input tokens.
+            true,
             submitted.parsing,
             0,
             submitted.tool_choice,

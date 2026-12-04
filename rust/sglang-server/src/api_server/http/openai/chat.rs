@@ -299,6 +299,9 @@ async fn chat_completions(
         .stream_options
         .is_some_and(|options| options.include_usage)
         || state.server_args.stream_response_default_include_usage;
+    let continuous_usage = request
+        .stream_options
+        .is_some_and(|options| options.continuous_usage_stats);
     let mut submitted = Vec::with_capacity(choices_per_prompt);
 
     let prompt_stub_tokens = chat_model.unreported_prompt_tokens() as u32;
@@ -372,6 +375,7 @@ async fn chat_completions(
             created,
             want_logprobs,
             include_usage,
+            continuous_usage,
             parsing,
             prompt_stub_tokens,
             stream_tool_choice,
@@ -815,6 +819,7 @@ pub(crate) fn chat_event_stream(
     created: u32,
     want_logprobs: bool,
     include_usage: bool,
+    continuous_usage: bool,
     parsing: OutputParsing,
     prompt_stub_tokens: u32,
     tool_choice: Option<ChatCompletionToolChoiceOption>,
@@ -848,6 +853,7 @@ pub(crate) fn chat_event_stream(
         let mut prompt_tokens = 0u32;
         let mut cached_tokens = 0u32;
         let mut completion_tokens = 0u64;
+        let mut completion_tokens_by_choice = vec![0u64; count];
         let mut reasoning_tokens_by_choice = vec![0u64; count];
         // One stateful reasoning splitter per choice (Python keeps a
         // `reasoning_parser_dict` per index).
@@ -912,7 +918,19 @@ pub(crate) fn chat_event_stream(
                 cached_tokens = output.cached_tokens;
             }
             completion_tokens = completion_tokens.saturating_add(output.completion_tokens);
+            completion_tokens_by_choice[index] =
+                completion_tokens_by_choice[index].saturating_add(output.completion_tokens);
             reasoning_tokens_by_choice[index] = output.reasoning_tokens;
+            // Python's `continuous_usage_stats`: every chunk of a step reports
+            // the choice's usage so far (the role chunk reports none).
+            let chunk_usage = continuous_usage.then(|| {
+                completion_usage(
+                    prompt_tokens,
+                    u32::try_from(completion_tokens_by_choice[index]).unwrap_or(u32::MAX),
+                    reasoning_tokens_by_choice[index],
+                    cache_report.then_some(output.cached_tokens),
+                )
+            });
             let mut finish_reason = chat_finish_reason(&output);
             let mut emitted = Vec::with_capacity(2);
             if let Some(parser) = deepseek_parsers.get_mut(index) {
@@ -1008,7 +1026,7 @@ pub(crate) fn chat_event_stream(
                         service_tier: service_tier.clone(),
                         system_fingerprint: None,
                         object: "chat.completion.chunk".into(),
-                        usage: None,
+                        usage: chunk_usage.clone(),
                     }),
                     id: None,
                     event: None,
@@ -1850,6 +1868,7 @@ mod tests {
             1,
             false,
             false,
+            false,
             parsing,
             0,
             None,
@@ -1953,6 +1972,7 @@ mod tests {
             1,
             false,
             true,
+            false,
             text_parsing(Some("deepseek-r1")),
             0,
             None,
@@ -2080,6 +2100,48 @@ mod tests {
         }
     }
 
+    /// Python's `continuous_usage_stats`: each chunk of a step carries the
+    /// choice's usage so far; the role chunk carries none; off, no chunk does.
+    #[tokio::test]
+    async fn continuous_usage_rides_every_chunk() {
+        for continuous in [true, false] {
+            let (choice, tx) = chat_submitted(0, "r0");
+            tx.send(chunk("r0", "Par", false)).await.unwrap();
+            tx.send(chunk("r0", "is", true)).await.unwrap();
+            let stream = chat_event_stream(
+                vec![choice],
+                "chatcmpl-test".into(),
+                "model".into(),
+                1,
+                false,
+                false,
+                continuous,
+                text_parsing(None),
+                0,
+                None,
+                false,
+                true,
+                None,
+                false,
+            );
+            futures::pin_mut!(stream);
+            let frames: Vec<serde_json::Value> = stream
+                .filter_map(|frame| async move { serde_json::from_str(&frame).ok() })
+                .collect()
+                .await;
+            let usage: Vec<&serde_json::Value> = frames.iter().map(|f| &f["usage"]).collect();
+            assert!(usage[0].is_null(), "role chunk: {:?}", frames[0]);
+            if continuous {
+                assert_eq!(usage[1]["prompt_tokens"], 5);
+                assert_eq!(usage[1]["completion_tokens"], 1);
+                assert_eq!(usage[2]["completion_tokens"], 2);
+                assert_eq!(usage[2]["total_tokens"], 7);
+            } else {
+                assert!(usage[1..].iter().all(|u| u.is_null()), "{frames:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn streaming_chat_emits_role_deltas_usage_and_done() {
         for cache_report in [false, true] {
@@ -2094,6 +2156,7 @@ mod tests {
                 1,
                 false,
                 true,
+                false,
                 text_parsing(None),
                 0,
                 None,
