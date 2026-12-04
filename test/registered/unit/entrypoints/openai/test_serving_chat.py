@@ -1942,6 +1942,28 @@ class ServingChatTestCase(CustomTestCase):
                     )
                     self.assertEqual(served, ("", "Paris.", []))
 
+    def test_continue_final_message_with_chatml_conversation_template(self):
+        """The final assistant turn must stay open: it used to be closed with
+        the separator, so the model started a new turn instead."""
+        for name in ("chatml", "chatml-llava"):
+            with self.subTest(template=name):
+                self.template_manager.chat_template_name = name
+                req = ChatCompletionRequest(
+                    model="x",
+                    messages=[
+                        {"role": "user", "content": "Recite the alphabet."},
+                        {"role": "assistant", "content": "A B C"},
+                    ],
+                    continue_final_message=True,
+                )
+                result = self.chat._apply_conversation_template(
+                    req, is_multimodal=False
+                )
+                self.assertTrue(
+                    result.prompt.endswith("<|im_start|>assistant\nA B C"),
+                    result.prompt,
+                )
+
     def test_jinja_uses_openai_tool_schema_first(self):
         """Ensure Jinja chat templates receive OpenAI-shaped tools by default."""
         self.template_manager.chat_template_name = None

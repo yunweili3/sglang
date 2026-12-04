@@ -2381,6 +2381,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 conv.messages.pop()
             # Rebuild the prompt from the conversation.
             prompt = conv.get_prompt()
+            # ChatML-style templates end a turn with the separator and a newline.
+            if conv.sep and prompt.endswith(conv.sep + "\n"):
+                prompt = prompt[:-1]
             # Strip trailing stop tokens or separators that indicate end-of-assistant.
             if isinstance(conv.stop_str, list):
                 for stop_token in conv.stop_str:
