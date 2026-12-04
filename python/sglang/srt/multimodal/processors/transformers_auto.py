@@ -135,6 +135,13 @@ class TransformersAutoMultimodalProcessor(BaseMultimodalProcessor):
             token_id = modality_to_token_id.get(item.modality)
             if token_id is not None:
                 item.offsets = self.get_mm_items_offset(input_ids, token_id)
+                if not item.offsets:
+                    # The model would find features with no token to hold
+                    # them and fail in the forward pass, inside the scheduler.
+                    name = item.modality.name.lower()
+                    raise ValueError(
+                        f"The prompt has no {name} placeholder for the {name} input."
+                    )
 
         return items
 
