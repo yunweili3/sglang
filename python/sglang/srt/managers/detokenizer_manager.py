@@ -416,6 +416,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 tokenizer=self.tokenizer,
                 disable_batch_decode=self.disable_tokenizer_batch_decode,
                 trim_matched_stop=self.trim_matched_stop,
+                vocab_size=self.vocab_size,
             )
         # If handling idle batch, set output_strs to [].
         output_strs = (

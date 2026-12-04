@@ -24,7 +24,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 from sglang.srt.beam_search.types import BeamSearchSequence
-from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
+from sglang.srt.managers.incremental_detokenize import (
+    DetokenizeHeader,
+    _clamp_decode_ids,
+)
 from sglang.srt.managers.io_struct import (
     BatchEmbeddingOutput,
     BatchStrOutput,
@@ -83,50 +86,47 @@ def decode_beam_search_output(
     tokenizer,
     disable_batch_decode: bool,
     trim_matched_stop: Callable,
+    vocab_size: Optional[int] = None,
 ) -> None:
-    """Fill each candidate sequence's `text` in place."""
-    if disable_batch_decode:
-        for i, beam_output in enumerate(recv_obj.beam_search_output):
-            header = headers[i]
-            if beam_output is None or header is None:
-                # A non-beam item of a mixed batch, or a row with no detokenize state.
-                continue
-            for beam in beam_output.sequences:
-                # A group's returned beams mix stop-finished and length-finished
-                # ones, so the leader's reason would trim the wrong ones.
-                trimmed_tokens = trim_matched_stop(
-                    beam.tokens,
-                    beam.finish_reason,
-                    header.no_stop_trim,
-                )
-                beam.text = tokenizer.decode(
-                    trimmed_tokens,
-                    skip_special_tokens=header.skip_special_tokens,
-                    spaces_between_special_tokens=header.spaces_between_special_tokens,
-                )
-    else:
-        # batch_decode takes scalar skip_special_tokens flags, so decode per
-        # request; batching all would apply request 0's flags to everyone.
-        for i, beam_output in enumerate(recv_obj.beam_search_output):
-            header = headers[i]
-            if beam_output is None or header is None:
-                # A non-beam item of a mixed batch, or a row with no detokenize state.
-                continue
-            trimmed_tokens = [
+    """Fill each candidate sequence's `text` in place.
+
+    Each sequence is decoded after the prompt tail and only the text past it is
+    kept, as the incremental detokenizer does: a SentencePiece decoder drops the
+    leading space of the first token it decodes.
+    """
+    for i, beam_output in enumerate(recv_obj.beam_search_output):
+        header = headers[i]
+        if beam_output is None or header is None:
+            # A non-beam item of a mixed batch, or a row with no detokenize state.
+            continue
+        prompt_tail = _clamp_decode_ids(header.prompt_tail_ids, vocab_size)
+        # A group's returned beams mix stop-finished and length-finished
+        # ones, so the leader's reason would trim the wrong ones.
+        rows = [prompt_tail]
+        rows.extend(
+            prompt_tail
+            + list(
                 trim_matched_stop(
                     beam.tokens,
                     beam.finish_reason,
                     header.no_stop_trim,
                 )
-                for beam in beam_output.sequences
-            ]
-            beam_texts = tokenizer.batch_decode(
-                trimmed_tokens,
-                skip_special_tokens=header.skip_special_tokens,
-                spaces_between_special_tokens=header.spaces_between_special_tokens,
             )
-            for beam, text in zip(beam_output.sequences, beam_texts):
-                beam.text = text
+            for beam in beam_output.sequences
+        )
+        kwargs = dict(
+            skip_special_tokens=header.skip_special_tokens,
+            spaces_between_special_tokens=header.spaces_between_special_tokens,
+        )
+        if disable_batch_decode:
+            texts = [tokenizer.decode(row, **kwargs) for row in rows]
+        else:
+            # batch_decode takes scalar skip_special_tokens flags, so decode per
+            # request; batching all would apply request 0's flags to everyone.
+            texts = tokenizer.batch_decode(rows, **kwargs)
+        prompt_text = texts[0]
+        for beam, text in zip(beam_output.sequences, texts[1:]):
+            beam.text = text[len(prompt_text) :]
 
 
 def build_beam_search_out(out: Dict[str, Any]) -> Dict[str, Any]:

@@ -199,5 +199,49 @@ class TestDecodeBeamSearchOutput(CustomTestCase):
                 self.assertTrue(all(s.text is None for s in packed.sequences))
 
 
+class _StripFirstSpaceTokenizer:
+    """SentencePiece-style: "\u2581" decodes to a space and the decoder strips
+    the leading space of the whole sequence."""
+
+    pieces = {5: "\u2581France", 6: "\u2581Paris", 7: "."}
+
+    def decode(self, tokens, **kwargs):
+        text = "".join(self.pieces[t] for t in tokens).replace("\u2581", " ")
+        return text[1:] if text.startswith(" ") else text
+
+    def batch_decode(self, token_lists, **kwargs):
+        return [self.decode(t) for t in token_lists]
+
+
+class TestBeamTextAfterPrompt(CustomTestCase):
+    """A beam's text is decoded after the prompt tail, as the incremental
+    detokenizer decodes a normal output: its first space survives."""
+
+    def test_first_space_kept(self):
+        header = DetokenizeHeader(
+            prompt_tail_ids=array("q", [5]),
+            skip_special_tokens=True,
+            spaces_between_special_tokens=True,
+            no_stop_trim=False,
+            http_worker_ipc=None,
+        )
+        for disable_batch_decode in (False, True):
+            beams = [
+                SimpleNamespace(tokens=[6, 7], finish_reason=None, text=None),
+                SimpleNamespace(tokens=[7], finish_reason=None, text=None),
+            ]
+            recv_obj = SimpleNamespace(
+                beam_search_output=[SimpleNamespace(sequences=beams)]
+            )
+            decode_beam_search_output(
+                recv_obj,
+                [header],
+                tokenizer=_StripFirstSpaceTokenizer(),
+                disable_batch_decode=disable_batch_decode,
+                trim_matched_stop=_trim,
+            )
+            self.assertEqual([b.text for b in beams], [" Paris.", "."])
+
+
 if __name__ == "__main__":
     unittest.main()
