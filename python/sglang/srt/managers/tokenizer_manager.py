@@ -2990,8 +2990,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 *(self._tokenize_one_request(obj) for obj in objs)
             )
 
-            # Cache the common prefix for parallel sampling
-            for i in range(batch_size):
+            # Cache the common prefix for parallel sampling. Without the radix
+            # cache nothing can reuse it: the warmup is one wasted prompt prefill.
+            warm_prefix = not get_memory().disable_radix_cache
+            for i in range(batch_size if warm_prefix else 0):
                 tmp_obj = copy.copy(objs[i])
                 # Warmup borrows the samples' LoRA references; only samples release
                 # them. Keep LoRA on tokenized_obj for the correct prefix-cache key.

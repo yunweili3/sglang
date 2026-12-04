@@ -1311,6 +1311,44 @@ class TestGenerateRequestCleanupOnDispatchFailure(CustomTestCase):
 
         self.assertFalse(tm.rid_to_state)
 
+    def _first_dispatched_max_new_tokens(self, disable_radix_cache):
+        tm = _make_tm_for_generate(self)
+        override = get_context().override_server_args(
+            disable_radix_cache=disable_radix_cache
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        obj = GenerateReqInput(
+            text="hello",
+            rid="base",
+            sampling_params={"n": 2, "max_new_tokens": 16},
+        )
+        tokenized = MagicMock()
+        tokenized.mm_inputs = None
+        tokenized.sampling_params = SamplingParams(max_new_tokens=16)
+        tm._tokenize_one_request = AsyncMock(return_value=tokenized)
+        dispatched = []
+
+        def _send(tokenized_obj):
+            dispatched.append(tokenized_obj.sampling_params.max_new_tokens)
+            raise RuntimeError("stop after the first dispatch")
+
+        tm._send_one_request = _send
+
+        async def drive():
+            await tm.generate_request(obj).__anext__()
+
+        with self.assertRaisesRegex(RuntimeError, "stop after the first dispatch"):
+            asyncio.run(drive())
+        self.assertFalse(tm.rid_to_state)
+        return dispatched[0]
+
+    def test_parallel_sampling_prefix_warmup_needs_the_radix_cache(self):
+        # The warmup is a max_new_tokens=0 copy of the request, sent first so
+        # the samples share its prefix. Nothing can reuse it without the cache.
+        self.assertEqual(self._first_dispatched_max_new_tokens(False), 0)
+        self.assertEqual(self._first_dispatched_max_new_tokens(True), 16)
+
     def test_thinking_budget_rejects_runtime_without_strict_thinking(self):
         tm = _make_tm_for_generate(self)
         obj = GenerateReqInput(
