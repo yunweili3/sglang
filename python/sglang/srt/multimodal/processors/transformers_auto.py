@@ -1,9 +1,11 @@
+import os
+import tempfile
 from typing import Optional
 
 import torch
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
-from sglang.srt.multimodal.media_io import load_image
+from sglang.srt.multimodal.media_io import VideoData, get_video_bytes, load_image
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
@@ -103,6 +105,24 @@ class TransformersAutoMultimodalProcessor(BaseMultimodalProcessor):
                 img = img.convert("RGB")
             images.append(img)
         return images
+
+    def _load_videos(self, video_data, tmp_dir: str) -> list:
+        """Fetch videos with the server's media loader for the HF processor.
+
+        The HF processor decodes a video from a URL or a local path only, and
+        fetches the URL itself. Loading the bytes here keeps video inputs under
+        the same rules as images (data: URLs, file:// URLs, the media URL
+        security policy, the size limit) and hands HF a private local copy.
+        """
+        videos = []
+        for i, data in enumerate(video_data or []):
+            if isinstance(data, (str, bytes, VideoData)):
+                path = os.path.join(tmp_dir, f"video_{i}")
+                with open(path, "wb") as f:
+                    f.write(get_video_bytes(data))
+                data = path
+            videos.append(data)
+        return videos
 
     def _apply_hf_processor(self, text: str, images=None, videos=None):
         """Run the HF processor on text + media and return the full output.
@@ -209,14 +229,15 @@ class TransformersAutoMultimodalProcessor(BaseMultimodalProcessor):
 
         # Load raw media
         images = self._load_images(image_data)
-        # TODO: video loading when needed
 
         # Apply HF processor — handles token expansion internally
-        processor_output = self._apply_hf_processor(
-            text=input_text,
-            images=images or None,
-            videos=video_data or None,
-        )
+        with tempfile.TemporaryDirectory(prefix="sglang_video_") as tmp_dir:
+            videos = self._load_videos(video_data, tmp_dir)
+            processor_output = self._apply_hf_processor(
+                text=input_text,
+                images=images or None,
+                videos=videos or None,
+            )
 
         input_ids = processor_output["input_ids"].flatten()
 
