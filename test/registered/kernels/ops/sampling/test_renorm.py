@@ -230,5 +230,48 @@ def test_top_k_renorm_probs_is_deterministic(batch_size, vocab_size, k):
     torch.testing.assert_close(fast, ref, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize(
+    "dtype,top_p",
+    [
+        (torch.float32, 1e-7),
+        (torch.float32, 1e-8),
+        (torch.float16, 1e-4),
+        (torch.bfloat16, 1e-3),
+        (torch.bfloat16, 1e-4),
+    ],
+)
+@pytest.mark.parametrize("vocab_size", [32000, 154880])
+def test_top_p_renorm_probs_triton_row_mass_below_target(dtype, top_p, vocab_size):
+    """A row whose mass is below 1 - top_p keeps its largest probability.
+
+    fp32 softmax rows sum to 1 within ~1e-7 and bf16/fp16 probabilities within
+    ~1e-3, so with a small top_p the target mass 1 - top_p can exceed the whole
+    row. The Triton pivot search (the HIP sampler path; Triton also runs it on
+    CUDA) must then keep the top token, as FlashInfer does, not return zeros.
+    """
+    from sglang.kernels.ops.sampling.renorm_triton import top_p_renorm_probs_triton
+
+    torch.manual_seed(0)
+    batch_size = 256
+    logits = torch.randn(batch_size, vocab_size, device="cuda:0") * 3.0
+    probs = torch.softmax(logits, dim=-1).to(dtype)
+
+    renorm_prob = top_p_renorm_probs_triton(probs, top_p)
+
+    assert torch.isfinite(renorm_prob).all()
+    torch.testing.assert_close(
+        renorm_prob.double().sum(dim=-1),
+        torch.ones(batch_size, dtype=torch.float64, device="cuda:0"),
+        rtol=0,
+        atol=1e-5,
+    )
+    row_max = probs.float().amax(dim=-1, keepdim=True)
+    kept = renorm_prob > 0
+    assert kept[probs.float() == row_max].all()
+    if dtype == torch.float32:
+        # top_p is below every row's top probability: only that token survives.
+        assert torch.equal(kept, probs == row_max)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -68,6 +68,7 @@ def _top_p_pass_kernel(
     part_ptr,
     tail_ptr,
     bounds_ptr,
+    targets_ptr,
     num_rows,
     vocab_size,
     num_tiles,
@@ -90,6 +91,9 @@ def _top_p_pass_kernel(
     # The denominator is summed from the kept probabilities (tail) rather than
     # taken as total - mass(key < pivot): for small top_p both terms are near 1
     # and the difference loses most of its precision.
+    # The target mass is capped at the row's own mass (targets), so a row that
+    # sums to less than 1 - top_p (fp32 softmax with a tiny top_p, bf16/fp16
+    # probabilities) still keeps its largest probability instead of nothing.
     row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     j = tl.arange(0, FANOUT)
@@ -118,7 +122,15 @@ def _top_p_pass_kernel(
             other=0.0,
         )
         mass = tl.sum(mass, axis=0)
-        target = 1.0 - tl.load(top_ps_ptr + row)
+        if PASS == 1:
+            # Pass 0's last candidate is ONE_KEY, so its mass is the whole row,
+            # summed exactly as every later candidate at or above the row max.
+            total = tl.sum(tl.where(j == FANOUT - 1, mass, 0.0), axis=0)
+            target = tl.minimum(1.0 - tl.load(top_ps_ptr + row), total)
+            if tile == 0:
+                tl.store(targets_ptr + row, target)
+        else:
+            target = tl.load(targets_ptr + row)
         # The last candidate is hi; if rounding leaves even it short, keep hi.
         first = tl.minimum(
             tl.min(tl.where(mass >= target, j, FANOUT), axis=0), FANOUT - 1
@@ -253,6 +265,7 @@ def top_p_renorm_probs_triton(
     bounds = torch.empty(
         (_TOP_P_PASSES + 1, batch_size, 2), dtype=torch.int32, device=device
     )
+    targets = torch.empty((batch_size,), dtype=torch.float32, device=device)
     top_ps = top_ps.contiguous()
     num_tiles = triton.cdiv(vocab_size, _TOP_P_CHUNK)
     grid = (batch_size, num_tiles)
@@ -264,6 +277,7 @@ def top_p_renorm_probs_triton(
             part,
             tail,
             bounds,
+            targets,
             batch_size,
             vocab_size,
             num_tiles,
