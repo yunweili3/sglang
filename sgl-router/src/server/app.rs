@@ -229,6 +229,10 @@ pub fn build_router_with_body_limit(ctx: Arc<AppContext>, max_body_bytes: usize)
             get(crate::server::routes::models::list_models),
         )
         .route(
+            "/v1/models/{*model}",
+            get(crate::server::routes::models::retrieve_model),
+        )
+        .route(
             "/workers",
             get(crate::server::routes::workers::list_workers)
                 .post(crate::server::routes::workers::create_worker),

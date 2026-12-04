@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::server::app_context::AppContext;
-use axum::extract::State;
+use crate::server::error::ApiError;
+use axum::extract::{Path, State};
 use axum::Json;
 use serde::Serialize;
 use std::sync::Arc;
@@ -33,6 +34,23 @@ pub async fn list_models(State(ctx): State<Arc<AppContext>>) -> Json<ModelsList>
         object: "list",
         data,
     })
+}
+
+/// OpenAI's retrieve-model route: the served model by its id or an alias
+/// (answered as the id, the only name advertised); any other name is a 404.
+pub async fn retrieve_model(
+    State(ctx): State<Arc<AppContext>>,
+    Path(model): Path<String>,
+) -> Result<Json<ModelEntry>, ApiError> {
+    let m = &ctx.config.model;
+    if model != m.id && !m.aliases.contains(&model) {
+        return Err(ApiError::ModelNotFound(model));
+    }
+    Ok(Json(ModelEntry {
+        id: m.id.clone(),
+        object: "model",
+        owned_by: "sglang",
+    }))
 }
 
 #[cfg(test)]
@@ -97,5 +115,34 @@ mod tests {
         // expect this field and some (e.g. langchain-openai) treat
         // `owned_by != "system"` as a meaningful signal.
         assert_eq!(v["data"][0]["owned_by"], "sglang");
+    }
+
+    #[tokio::test]
+    async fn retrieves_the_served_model() {
+        let mut ctx = crate::server::app_context::AppContext::stub();
+        ctx.config.model.id = "Qwen/Qwen3-0.6B".into();
+        ctx.config.model.aliases = vec!["qwen3".into()];
+        let app = crate::server::app::build_router(std::sync::Arc::new(ctx));
+        for (path, status) in [
+            ("/v1/models/Qwen/Qwen3-0.6B", StatusCode::OK),
+            ("/v1/models/qwen3", StatusCode::OK),
+            ("/v1/models/ghost", StatusCode::NOT_FOUND),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), status, "{path}");
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if status == StatusCode::OK {
+                assert_eq!(v["id"], "Qwen/Qwen3-0.6B", "{path}");
+                assert_eq!(v["object"], "model");
+                assert_eq!(v["owned_by"], "sglang");
+            } else {
+                assert_eq!(v["error"]["code"], "model_not_found", "{v}");
+            }
+        }
     }
 }
