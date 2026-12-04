@@ -52,7 +52,24 @@ pub struct DynamoTokenizer {
     without_specials: dynamo_tokenizers::Tokenizer,
     with_specials: dynamo_tokenizers::Tokenizer,
     bos: Option<i32>,
+    /// `Some` for a tokenizer class whose BOS SGLang restores from
+    /// `add_bos_token`: the prompt prefix `add_special_tokens` adds instead of
+    /// tokenizer.json's post-processor (`None` inside when the flag is off).
+    flag_bos: Option<Option<i32>>,
 }
+
+/// Tokenizer classes whose specials SGLang rebuilds from `add_bos_token`
+/// (`_fix_v5_add_bos_eos_token`): BOS when the flag is set (default true), no
+/// EOS, whatever tokenizer.json's post-processor adds.
+const BOS_FLAG_CLASSES: [&str; 7] = [
+    "LlamaTokenizer",
+    "LlamaTokenizerFast",
+    "CodeLlamaTokenizer",
+    "CodeLlamaTokenizerFast",
+    "GemmaTokenizer",
+    "GemmaTokenizerFast",
+    "CohereTokenizerFast",
+];
 
 /// Load the tokenizer shared (Arc-backed) by the encode pool and detok shards.
 /// `tokenizer_path` is a tokenizer file, a model dir, or an HF Hub repo id
@@ -89,6 +106,7 @@ impl DynamoTokenizer {
             without_specials,
             with_specials,
             bos: None,
+            flag_bos: None,
         }
     }
 
@@ -100,6 +118,7 @@ impl DynamoTokenizer {
             load_tokenizer(Some(path), revision, true)?,
         );
         tokenizer.bos = configured_bos(&tokenizer.without_specials, path, revision);
+        tokenizer.flag_bos = flagged_bos(path, revision, tokenizer.bos);
         Ok(tokenizer)
     }
 
@@ -134,13 +153,30 @@ fn configured_bos(
     }
 }
 
+/// `_fix_v5_add_bos_eos_token`: for [`BOS_FLAG_CLASSES`], the BOS that
+/// `add_special_tokens` puts first (the configured one when `add_bos_token`,
+/// default true, is on); `None` for other classes, which keep tokenizer.json's
+/// post-processor.
+fn flagged_bos(path: &str, revision: Option<&str>, bos: Option<i32>) -> Option<Option<i32>> {
+    let config = crate::resolve_model_file(path, revision, "tokenizer_config.json")?;
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
+    let class = config["tokenizer_class"].as_str()?;
+    if !BOS_FLAG_CLASSES.contains(&class) {
+        return None;
+    }
+    let add_bos = config["add_bos_token"].as_bool().unwrap_or(true);
+    Some(bos.filter(|_| add_bos))
+}
+
 impl TextTokenizer for DynamoTokenizer {
     fn bos_token_id(&self) -> Option<i32> {
         self.bos
     }
 
     fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<i32>, Error> {
-        let encoding = if add_special_tokens {
+        let flag_bos = self.flag_bos.filter(|_| add_special_tokens);
+        let encoding = if add_special_tokens && flag_bos.is_none() {
             &self.with_specials
         } else {
             &self.without_specials
@@ -148,7 +184,8 @@ impl TextTokenizer for DynamoTokenizer {
         .encode(text)
         .map_err(|e| Error::Tokenize(e.to_string()))?;
         // Vocab ids are non-negative and fit in i32.
-        Ok(encoding.token_ids().iter().map(|&id| id as i32).collect())
+        let ids = encoding.token_ids().iter().map(|&id| id as i32);
+        Ok(flag_bos.flatten().into_iter().chain(ids).collect())
     }
 
     fn encode_segments(
@@ -165,14 +202,16 @@ impl TextTokenizer for DynamoTokenizer {
             }
             return Ok(ids);
         }
-        let encoding = if add_special_tokens {
+        let flag_bos = self.flag_bos.filter(|_| add_special_tokens);
+        let encoding = if add_special_tokens && flag_bos.is_none() {
             &self.with_specials
         } else {
             &self.without_specials
         }
         .encode_segments(segments)
         .map_err(|error| Error::Tokenize(error.to_string()))?;
-        Ok(encoding.token_ids().iter().map(|&id| id as i32).collect())
+        let ids = encoding.token_ids().iter().map(|&id| id as i32);
+        Ok(flag_bos.flatten().into_iter().chain(ids).collect())
     }
 }
 
@@ -181,6 +220,55 @@ mod tests {
     use dynamo_tokenizers::EncodeSegment;
 
     use super::*;
+
+    /// `_fix_v5_add_bos_eos_token`: a Llama/Gemma-class tokenizer adds its BOS by
+    /// `add_bos_token` (default true) whatever tokenizer.json's post-processor
+    /// does; other classes keep the post-processor.
+    #[test]
+    fn add_bos_token_decides_the_bos_for_llama_classes() {
+        let load = |config: &str, with_template: bool| {
+            let dir = std::env::temp_dir().join(format!(
+                "processor-flag-bos-{}-{}",
+                std::process::id(),
+                config.len() + usize::from(with_template)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut tokenizer = serde_json::json!({
+                "added_tokens": [{"id": 0, "content": "<s>", "single_word": false, "lstrip": false,
+                    "rstrip": false, "normalized": false, "special": true}],
+                "pre_tokenizer": {"type": "Whitespace"},
+                "model": {"type": "WordLevel", "unk_token": "[UNK]",
+                    "vocab": {"<s>": 0, "[UNK]": 1, "Hi": 2}},
+            });
+            if with_template {
+                tokenizer["post_processor"] = serde_json::json!({"type": "TemplateProcessing",
+                    "single": [{"SpecialToken": {"id": "<s>", "type_id": 0}},
+                        {"Sequence": {"id": "A", "type_id": 0}}],
+                    "pair": [{"Sequence": {"id": "A", "type_id": 0}}],
+                    "special_tokens": {"<s>": {"id": "<s>", "ids": [0], "tokens": ["<s>"]}}});
+            }
+            let file = dir.join("tokenizer.json");
+            std::fs::write(&file, tokenizer.to_string()).unwrap();
+            std::fs::write(dir.join("tokenizer_config.json"), config).unwrap();
+            let loaded = DynamoTokenizer::load(file.to_str().unwrap(), None).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+            loaded
+        };
+        let llama = r#"{"tokenizer_class": "LlamaTokenizerFast", "bos_token": "<s>"}"#;
+        // No BOS in tokenizer.json's post-processor (DeepSeek-V2/V3): the flag adds it.
+        let tokenizer = load(llama, false);
+        assert_eq!(tokenizer.encode("Hi", true).unwrap(), [0, 2]);
+        assert_eq!(tokenizer.encode("Hi", false).unwrap(), [2]);
+        let segments = [EncodeSegment::new("Hi", false)];
+        assert_eq!(tokenizer.encode_segments(&segments, true).unwrap(), [0, 2]);
+        // add_bos_token false wins over a post-processor that adds BOS.
+        let off = r#"{"tokenizer_class": "LlamaTokenizerFast", "bos_token": "<s>", "add_bos_token": false}"#;
+        assert_eq!(load(off, true).encode("Hi", true).unwrap(), [2]);
+        // Another class keeps the post-processor, with or without BOS.
+        let qwen = r#"{"tokenizer_class": "Qwen2TokenizerFast", "bos_token": "<s>"}"#;
+        assert_eq!(load(qwen, false).encode("Hi", true).unwrap(), [2]);
+        assert_eq!(load(qwen, true).encode("Hi", true).unwrap(), [0, 2]);
+    }
 
     /// With a configured, auto-added `<s>`, the template encodes without it and the
     /// continuation loses one leading BOS, as on Python.
