@@ -776,6 +776,14 @@ class SamplingParams:
                     f"num_inference_steps must be a positive int, got {self.num_inference_steps!r}"
                 )
 
+        if self.max_sequence_length is not None and (
+            isinstance(self.max_sequence_length, bool)
+            or not isinstance(self.max_sequence_length, int)
+            or self.max_sequence_length <= 0
+        ):
+            raise ValueError(
+                f"max_sequence_length must be a positive int, got {self.max_sequence_length!r}"
+            )
         validate_frame_interpolation_exp(self.frame_interpolation_exp)
 
         if self.progressive_mode not in ("fullres", "dct", "dct_rewind"):

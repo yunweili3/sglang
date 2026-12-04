@@ -114,6 +114,14 @@ class TestSamplingParamsValidate(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "skip_softmax_params"):
                     SamplingParams(skip_softmax_params=params)
 
+    def test_max_sequence_length_must_be_positive_int(self):
+        self.assertIsNone(SamplingParams().max_sequence_length)
+        self.assertEqual(SamplingParams(max_sequence_length=8).max_sequence_length, 8)
+        for value in (0, -1, True, 1.5, "8"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, r"max_sequence_length"):
+                    SamplingParams(max_sequence_length=value)
+
     def test_seed_accepts_int_or_non_empty_int_list(self):
         self.assertEqual(SamplingParams(seed=7).seed, 7)
         self.assertEqual(SamplingParams(seed=[7, 8]).seed, [7, 8])
