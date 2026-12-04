@@ -13,6 +13,8 @@ if is_flashinfer_available():
 else:
     _flashinfer_top_k = None
 
+_FLASHINFER_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
 
 def radix_topk(
     scores: torch.Tensor, k: int, sorted: bool = True
@@ -25,9 +27,19 @@ def radix_topk(
     when values tie at the k-th place, which of the tied ids are returned is
     fixed for a given input, but it may differ from ``torch.topk``'s choice.
     Without FlashInfer, or for a tensor that is not on the GPU, this is
-    ``torch.topk``.
+    ``torch.topk``. So is any input FlashInfer does not take: it reads 2-D
+    fp32/fp16/bf16 rows only, fails on an empty batch and, for ``k`` above the
+    row width, pads the result with entries that are not in the row instead of
+    raising as ``torch.topk`` does.
     """
-    if _flashinfer_top_k is not None and scores.is_cuda:
+    if (
+        _flashinfer_top_k is not None
+        and scores.is_cuda
+        and scores.ndim == 2
+        and scores.dtype in _FLASHINFER_DTYPES
+        and scores.shape[0] > 0
+        and 1 <= k <= scores.shape[1]
+    ):
         # FlashInfer only reads dense rows.
         return _flashinfer_top_k(
             scores.contiguous(), k, sorted=sorted, deterministic=True
