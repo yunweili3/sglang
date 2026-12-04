@@ -521,15 +521,23 @@ class GenerateReqInput:
             raise ValueError(
                 "encoder_handoff requires the private SGLANG_RUST_SERVER listener"
             )
-        if (
-            self.text is None and self.input_ids is None and self.input_embeds is None
-        ) or (
-            self.text is not None
-            and self.input_ids is not None
-            and self.input_embeds is not None
-        ):
+        provided = [
+            name
+            for name, value in (
+                ("text", self.text),
+                ("input_ids", self.input_ids),
+                ("input_embeds", self.input_embeds),
+            )
+            if value is not None
+        ]
+        if not provided:
             raise ValueError(
                 "Either text, input_ids or input_embeds should be provided."
+            )
+        # Two prompt forms would be one silently ignored (input_ids won over text).
+        if len(provided) > 1:
+            raise ValueError(
+                f"{' and '.join(provided)} cannot be provided at the same time"
             )
         if (
             self.return_flat_raw_top_logprobs
