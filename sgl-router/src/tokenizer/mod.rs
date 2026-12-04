@@ -83,6 +83,9 @@ pub struct TokenizerRegistry {
     chat_model: ChatModel,
     /// Ids of the placeholder tokens a rendered chat carries for its images.
     media_token_ids: Vec<u32>,
+    /// The model's `vocab_size` from `config.json` (SGLang's
+    /// `model_config.vocab_size`); `None` if unknown.
+    vocab_size: Option<u64>,
 }
 
 /// Image placeholder tokens the chat renderers emit, by their spelling in
@@ -178,6 +181,11 @@ fn context_length(config: &serde_json::Value) -> u64 {
     .map_or(2048, |len| (factor * len) as u64)
 }
 
+/// SGLang's `model_config.vocab_size`: the text config's `vocab_size`.
+fn vocab_size(config: &serde_json::Value) -> Option<u64> {
+    config.get("text_config").unwrap_or(config)["vocab_size"].as_u64()
+}
+
 /// The served model's tokenizer as SGLang's OpenAI layer uses it.
 struct OpenAiTokens {
     tokenizer: Arc<Tokenizer>,
@@ -222,12 +230,10 @@ impl TokenizerRegistry {
                 pieces: TokenPieces::from_tokenizer_json(&json),
             }));
         }
+        let config = files.json("config.json").ok().flatten();
+        me.vocab_size = config.as_ref().and_then(vocab_size);
         me.chat_model = ChatModel {
-            context_length: files
-                .json("config.json")
-                .ok()
-                .flatten()
-                .map(|config| context_length(&config)),
+            context_length: config.as_ref().map(context_length),
             generation_config: files
                 .json("generation_config.json")
                 .ok()
@@ -319,6 +325,11 @@ impl TokenizerRegistry {
     /// the tokenizer declares none).
     pub fn media_token_ids(&self) -> &[u32] {
         &self.media_token_ids
+    }
+
+    /// The model's vocabulary size, when its `config.json` declares one.
+    pub fn vocab_size(&self) -> Option<u64> {
+        self.vocab_size
     }
 
     pub fn stats(&self) -> &stats::TokenizerStats {
@@ -512,6 +523,17 @@ mod tests {
             Arc::ptr_eq(&a, &b),
             "registry should return shared Arc, not clones"
         );
+    }
+
+    #[test]
+    fn vocab_size_reads_the_text_config() {
+        use serde_json::json;
+        assert_eq!(vocab_size(&json!({"vocab_size": 151936})), Some(151936));
+        assert_eq!(
+            vocab_size(&json!({"vocab_size": 1, "text_config": {"vocab_size": 262208}})),
+            Some(262208)
+        );
+        assert_eq!(vocab_size(&json!({"model_type": "llama"})), None);
     }
 
     #[test]

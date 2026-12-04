@@ -85,6 +85,15 @@ pub async fn detokenize(
     Json(req): Json<DetokenizeRequest>,
 ) -> Result<Json<DetokenizeResponse>, ApiError> {
     let tok = served_tokenizer(&ctx)?;
+    // SGLang's `_out_of_vocab_error`: an id outside the model's vocabulary is
+    // the client's 400, not an empty decode.
+    if let Some(vocab_size) = ctx.preprocessor.tokenizers().vocab_size() {
+        if let Some(id) = req.tokens.iter().find(|&&id| u64::from(id) >= vocab_size) {
+            return Err(ApiError::BadRequest(format!(
+                "Invalid input: token id {id} is out of vocabulary; valid range is [0, {vocab_size})."
+            )));
+        }
+    }
     let text =
         off_worker::run(|| adapter::decode_complete(&tok, &req.tokens, req.skip_special_tokens))
             .map_err(|e| {
@@ -115,6 +124,10 @@ mod tests {
     use crate::config::PolicyKind;
 
     fn ctx_with_tiny() -> Arc<AppContext> {
+        ctx_with_tokenizer("tests/fixtures/tiny_tokenizer.json")
+    }
+
+    fn ctx_with_tokenizer(tokenizer_path: &str) -> Arc<AppContext> {
         let cfg = crate::config::Config {
             server: crate::config::ServerConfig {
                 host: "x".into(),
@@ -125,7 +138,7 @@ mod tests {
             model: crate::config::ModelConfig {
                 aliases: Vec::new(),
                 id: "tiny".into(),
-                tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
+                tokenizer_path: Some(tokenizer_path.into()),
                 disable_input_ids_forwarding: false,
                 tokenizer: Default::default(),
                 policy: PolicyKind::RoundRobin,
@@ -166,6 +179,53 @@ mod tests {
             worker_registry,
             policies,
         ))
+    }
+
+    /// SGLang's `_out_of_vocab_error`: with a `config.json` beside the
+    /// tokenizer, an id outside [0, vocab_size) is a 400, not an empty decode.
+    #[tokio::test]
+    async fn detokenize_rejects_out_of_vocabulary_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            "tests/fixtures/tiny_tokenizer.json",
+            dir.path().join("tokenizer.json"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"vocab_size": 300}"#).unwrap();
+        let app = crate::server::app::build_router(ctx_with_tokenizer(
+            dir.path().join("tokenizer.json").to_str().unwrap(),
+        ));
+        let detokenize = |tokens: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "model": "tiny", "tokens": tokens
+                }))
+                .unwrap();
+                let res = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/detokenize")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                (status, String::from_utf8(bytes.to_vec()).unwrap())
+            }
+        };
+        let (status, body) = detokenize(serde_json::json!([104, 300])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.contains("token id 300 is out of vocabulary; valid range is [0, 300)."),
+            "{body}"
+        );
+        let (status, body) = detokenize(serde_json::json!([104, 299])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     #[tokio::test]
