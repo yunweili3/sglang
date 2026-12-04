@@ -168,6 +168,7 @@ impl ChatFormatter {
                         args,
                         messages: None,
                         tools: None,
+                        add_generation_prompt: None,
                     },
                 )
             }
@@ -449,6 +450,8 @@ struct TemplateArgsRequest<'a> {
     args: HashMap<String, Value>,
     messages: Option<minijinja::Value>,
     tools: Option<Option<Value>>,
+    /// Replaces the request's own `add_generation_prompt` when set.
+    add_generation_prompt: Option<bool>,
 }
 
 impl OAIChatLikeRequest for TemplateArgsRequest<'_> {
@@ -494,7 +497,8 @@ impl OAIChatLikeRequest for TemplateArgsRequest<'_> {
     }
 
     fn should_add_generation_prompt(&self) -> bool {
-        self.request.should_add_generation_prompt()
+        self.add_generation_prompt
+            .unwrap_or_else(|| self.request.should_add_generation_prompt())
     }
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {

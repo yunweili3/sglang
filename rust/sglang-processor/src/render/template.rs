@@ -83,9 +83,41 @@ impl ChatFormatter {
             args: args.kwargs.clone(),
             messages,
             tools: jinja.then(|| args.tools.clone()),
+            add_generation_prompt: None,
         };
         let prompt = self.render_prompt(&request)?;
         Ok((prompt, continuation.unwrap_or_default()))
+    }
+
+    /// Render `request`'s messages as given, the trailing assistant turn included,
+    /// with the template's `add_generation_prompt` set to `add_generation_prompt`:
+    /// Python's `/v1/tokenize` with `add_generation_prompt`. `None` when the
+    /// formatter is not a Jinja chat template, which Python refuses for this.
+    pub fn render_as_given(
+        &self,
+        request: &CreateChatCompletionRequest,
+        args: &TemplateArgs,
+        add_generation_prompt: bool,
+    ) -> Option<Result<String, TemplateError>> {
+        let jinja = matches!(
+            self,
+            ChatFormatter::HuggingFace { .. }
+                | ChatFormatter::KimiK25 { .. }
+                | ChatFormatter::MiniMaxM3 { .. }
+                | ChatFormatter::Qwen38 { .. }
+                | ChatFormatter::Step3p5 { .. }
+        );
+        if !jinja {
+            return None;
+        }
+        let request = TemplateArgsRequest {
+            request,
+            args: args.kwargs.clone(),
+            messages: None,
+            tools: Some(args.tools.clone()),
+            add_generation_prompt: Some(add_generation_prompt),
+        };
+        Some(self.render_prompt(&request).map(RenderedPrompt::into_text))
     }
 }
 

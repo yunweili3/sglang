@@ -15,10 +15,12 @@ use axum::{
 use futures::future::try_join_all;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sglang_processor::TemplateArgs;
+use sglang_processor::dynamo_protocols::types::CreateChatCompletionRequest;
 
 use super::super::auth::DeclaredRoute;
 use super::chat::{ChatBody, ChatRequest};
-use super::template::{RenderedChat, render_chat};
+use super::template::{ChatFormatter, RenderedChat, render_chat};
 use super::{AppState, contains_media, lowered};
 use crate::api_server::core::CoreError;
 use crate::message::types::{OneOrMany, TokenIds};
@@ -43,8 +45,13 @@ struct TokenizeBody {
     prompt: Option<OneOrMany<String>>,
     #[serde(default)]
     messages: Option<Value>,
-    #[serde(default = "default_true")]
-    add_special_tokens: bool,
+    /// Unset is `true` for `prompt`; with `add_generation_prompt` an unset value
+    /// is `false` (Python reads whether it was sent).
+    #[serde(default)]
+    add_special_tokens: Option<bool>,
+    /// With `messages`: render them as given, passing this to the chat template.
+    #[serde(default)]
+    add_generation_prompt: Option<bool>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
@@ -120,7 +127,29 @@ async fn tokenize(
         })
     };
     let (texts, add_special_tokens) = match (body.prompt, body.messages) {
-        (Some(prompt), None) => (prompt, body.add_special_tokens),
+        (Some(prompt), None) => (prompt, body.add_special_tokens.unwrap_or(true)),
+        // Python's `add_generation_prompt`: the messages as given, encoded with
+        // the `add_special_tokens` the request sent (default false). Continuing
+        // the final message (which needs the flag on) renders as chat does.
+        (None, Some(messages))
+            if body.add_generation_prompt.is_some()
+                && !(body.add_generation_prompt == Some(true)
+                    && body.rest.get("continue_final_message") == Some(&Value::Bool(true))) =>
+        {
+            let chat = chat_body(messages, body.rest);
+            let add_generation_prompt = body.add_generation_prompt.unwrap_or_default();
+            let prompt = match render_as_given(&state, chat, add_generation_prompt) {
+                Ok(prompt) => prompt,
+                Err((error_type, message)) => {
+                    return error_body(StatusCode::BAD_REQUEST, error_type, message);
+                }
+            };
+            let add_special_tokens = body.add_special_tokens.unwrap_or(false);
+            return match state.core.tokenize(prompt, add_special_tokens).await {
+                Ok(tokens) => Json(one(tokens)).into_response(),
+                Err(error) => core_error(error, "tokenization"),
+            };
+        }
         // Encoded as on the chat path (Python's `add_special_tokens=False`).
         (None, Some(messages)) => {
             let chat = chat_body(messages, body.rest);
@@ -175,14 +204,15 @@ fn chat_body(messages: Value, mut fields: Map<String, Value>) -> Value {
     Value::Object(fields)
 }
 
-/// Render a chat request through the typed handler's path. A failure is a 400,
-/// returned as its error type and message.
-fn render_chat_prompt(
+const INVALID_BODY: &str = "Bad Request";
+const BAD_REQUEST: &str = "BadRequestError";
+
+/// The chat request of a tokenize body, checked as the chat path checks it,
+/// with the formatter that renders it.
+fn chat_request(
     state: &AppState,
     body: Value,
-) -> Result<RenderedChat, (&'static str, String)> {
-    const INVALID_BODY: &str = "Bad Request";
-    const BAD_REQUEST: &str = "BadRequestError";
+) -> Result<(CreateChatCompletionRequest, Value, &ChatFormatter), (&'static str, String)> {
     let ChatBody {
         request: ChatRequest { request, .. },
         raw: body,
@@ -199,6 +229,43 @@ fn render_chat_prompt(
     let Some(formatter) = &state.chat_formatter else {
         return Err((BAD_REQUEST, "this model has no usable chat template".into()));
     };
+    Ok((request, body, formatter))
+}
+
+/// Python's `_tokenize_chat_request` with `add_generation_prompt` set: the
+/// messages rendered as given through a Jinja chat template, the flag passed
+/// to it. A failure is a 400, returned as its error type and message.
+fn render_as_given(
+    state: &AppState,
+    body: Value,
+    add_generation_prompt: bool,
+) -> Result<String, (&'static str, String)> {
+    if body["continue_final_message"] == true && !add_generation_prompt {
+        return Err((
+            BAD_REQUEST,
+            "continue_final_message needs add_generation_prompt to open the assistant turn.".into(),
+        ));
+    }
+    let (request, body, formatter) = chat_request(state, body)?;
+    let args = TemplateArgs::new(&body, &state.server_args.default_chat_template_kwargs);
+    formatter
+        .render_as_given(&request, &args, add_generation_prompt)
+        .ok_or_else(|| {
+            (
+                BAD_REQUEST,
+                "add_generation_prompt is supported only with a Jinja chat template.".into(),
+            )
+        })?
+        .map_err(|error| (BAD_REQUEST, format!("chat template render failed: {error}")))
+}
+
+/// Render a chat request through the typed handler's path. A failure is a 400,
+/// returned as its error type and message.
+fn render_chat_prompt(
+    state: &AppState,
+    body: Value,
+) -> Result<RenderedChat, (&'static str, String)> {
+    let (request, body, formatter) = chat_request(state, body)?;
     render_chat(
         formatter,
         body,
@@ -261,6 +328,18 @@ mod tests {
     /// standing in for an auto-added BOS) and detokenize with a description
     /// of what it was asked, so the tests see exactly what reached it.
     fn answering_state() -> Arc<AppState> {
+        answering_state_with(
+            sglang_processor::load_chat_formatter(
+                None,           /* config_file */
+                None,           /* model_path */
+                None,           /* model_type */
+                Some("chatml"), /* chat_template_arg */
+            )
+            .unwrap(),
+        )
+    }
+
+    fn answering_state_with(formatter: ChatFormatter) -> Arc<AppState> {
         let (intake_tx, intake_rx) = flume::unbounded::<TmEvent>();
         tokio::spawn(async move {
             while let Ok(TmEvent::Intake { request, admission }) = intake_rx.recv_async().await {
@@ -322,15 +401,7 @@ mod tests {
                 server_args.as_ref(),
             ),
             server_args,
-            chat_formatter: Some(
-                sglang_processor::load_chat_formatter(
-                    None,           /* config_file */
-                    None,           /* model_path */
-                    None,           /* model_type */
-                    Some("chatml"), /* chat_template_arg */
-                )
-                .unwrap(),
-            ),
+            chat_formatter: Some(formatter),
             generate_hook: None,
             openai_chat: None,
         })
@@ -389,6 +460,69 @@ mod tests {
         assert_eq!(body, json!({"text": ["[1] false", "[] false"]}));
         let (_, body) = call("/v1/detokenize", json!({"tokens": []})).await;
         assert_eq!(body, json!({"text": ""}));
+    }
+
+    /// Python's `add_generation_prompt`: the messages render as given through a
+    /// Jinja template, the flag reaching the template and the final assistant
+    /// turn kept, encoded with the sent `add_special_tokens` (default false).
+    #[tokio::test]
+    async fn add_generation_prompt_renders_the_messages_as_given() {
+        let template = "{% for m in messages %}<{{ m.role }}> {{ m.content }} {% endfor %}\
+                        {% if add_generation_prompt %}<assistant> {% endif %}";
+        let formatter =
+            super::super::test_utils::checkpoint_formatter(&json!({"model_type": "toy"}), template);
+        assert!(matches!(formatter, ChatFormatter::HuggingFace { .. }));
+        let state = answering_state_with(formatter);
+        let call = |body: serde_json::Value| {
+            let app = routes().with_state(state.clone());
+            async move {
+                let response = post_json(app, "/v1/tokenize", body).await;
+                (response.status(), body_json(response).await)
+            }
+        };
+        let user = json!({"role": "user", "content": "hi"});
+        let assistant = json!({"role": "assistant", "content": "yo"});
+        // The answering core counts each word's length: "<user> hi <assistant> yo".
+        let (status, body) =
+            call(json!({"messages": [user, assistant], "add_generation_prompt": false})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["tokens"], json!([6, 2, 11, 2]));
+        let (_, body) = call(json!({"messages": [user], "add_generation_prompt": true})).await;
+        assert_eq!(body["tokens"], json!([6, 2, 11]));
+        let (_, body) = call(json!({"messages": [user], "add_generation_prompt": false})).await;
+        assert_eq!(body["tokens"], json!([6, 2]));
+        // An explicit add_special_tokens reaches the encode (the core's 0 is a BOS).
+        let (_, body) = call(json!({
+            "messages": [user], "add_generation_prompt": false, "add_special_tokens": true,
+        }))
+        .await;
+        assert_eq!(body["tokens"], json!([0, 6, 2]));
+        let (status, error) = call(json!({
+            "messages": [user, assistant], "add_generation_prompt": false,
+            "continue_final_message": true,
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error["message"],
+            "continue_final_message needs add_generation_prompt to open the assistant turn."
+        );
+    }
+
+    /// A named conversation template is not a Jinja template, which Python
+    /// refuses `add_generation_prompt` for.
+    #[tokio::test]
+    async fn add_generation_prompt_needs_a_jinja_template() {
+        let (status, error) = call(
+            "/v1/tokenize",
+            json!({"messages": [{"role": "user", "content": "hi"}], "add_generation_prompt": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error["message"],
+            "add_generation_prompt is supported only with a Jinja chat template."
+        );
     }
 
     /// Bad bodies get Python's flat `ErrorResponse` with a 400.
