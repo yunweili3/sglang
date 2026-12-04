@@ -312,6 +312,12 @@ impl Default for SamplingParams {
 /// the small seeds clients pick by hand.
 const SAMPLE_SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
 
+/// The seed of sample `sample_index` among a request's `n` samples that share
+/// `seed`: sample 0 keeps it, the others step by `SAMPLE_SEED_STRIDE`.
+pub fn sample_seed(seed: i64, sample_index: usize) -> i64 {
+    (seed as u64).wrapping_add((sample_index as u64).wrapping_mul(SAMPLE_SEED_STRIDE)) as i64
+}
+
 impl SamplingParams {
     /// These params for sample `sample_index` of the request's `n` samples.
     /// Sample 0 keeps the request's seed, so `n == 1` is unchanged; the others get
@@ -319,10 +325,9 @@ impl SamplingParams {
     /// copies. Python's `SamplingParams.for_sample` derives the same seeds.
     pub fn for_sample(&self, sample_index: usize) -> Self {
         let mut params = self.clone();
-        params.sampling_seed = self.sampling_seed.map(|seed| {
-            (seed as u64).wrapping_add((sample_index as u64).wrapping_mul(SAMPLE_SEED_STRIDE))
-                as i64
-        });
+        params.sampling_seed = self
+            .sampling_seed
+            .map(|seed| sample_seed(seed, sample_index));
         params
     }
 

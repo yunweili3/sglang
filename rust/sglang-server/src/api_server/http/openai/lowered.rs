@@ -31,6 +31,7 @@ use crate::api_server::http::native_api::{
 };
 use crate::message::config::ServerArgs;
 use crate::message::request::check_prompt_copies;
+use crate::message::sampling::sample_seed;
 use crate::utils::error::Error;
 
 /// The server facts and tokenizer the processor's chat layer reads.
@@ -378,6 +379,18 @@ fn copy_prompt_per_choice(generate: &mut Value) -> Result<(), Error> {
     check_prompt_copies(ids, &fields, n)?;
     generate["sampling_params"]["n"] = 1.into();
     generate["input_ids"] = Value::Array(vec![generate["input_ids"].take(); n]);
+    // Choices sharing one seed would sample the same tokens: each gets the seed
+    // Python's parallel sampling derives for it (`SamplingParams.for_sample`).
+    if let Some(seed) = generate["sampling_params"]["sampling_seed"].as_i64() {
+        let shared = generate["sampling_params"].take();
+        generate["sampling_params"] = (0..n)
+            .map(|index| {
+                let mut params = shared.clone();
+                params["sampling_seed"] = sample_seed(seed, index).into();
+                params
+            })
+            .collect();
+    }
     // Python's parallel sampling repeats the prompt's list-form fields with it,
     // and a rid list names the one prompt.
     for key in PROMPT_LIST_FIELDS {
@@ -586,6 +599,38 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let value = body_json(response).await;
         assert_eq!(value["choices"].as_array().unwrap().len(), 2);
+    }
+
+    /// A seed is shared by the `n` choices' request, so each copy of the prompt
+    /// gets the seed Python's `SamplingParams.for_sample` derives for its index;
+    /// without a seed the one `sampling_params` is left as it is.
+    #[test]
+    fn n_choices_get_their_own_seeds() {
+        let mut generate = json!({
+            "input_ids": [1, 2],
+            "sampling_params": {"n": 3, "sampling_seed": 42, "temperature": 1.0},
+        });
+        copy_prompt_per_choice(&mut generate).unwrap();
+        let params = generate["sampling_params"].as_array().unwrap();
+        let seeds: Vec<_> = params.iter().map(|p| p["sampling_seed"].clone()).collect();
+        assert_eq!(
+            seeds,
+            [
+                json!(42),
+                json!(-7046029254386353089_i64),
+                json!(4354685564936845396_i64)
+            ]
+        );
+        assert!(
+            params
+                .iter()
+                .all(|p| p["n"] == 1 && p["temperature"] == 1.0)
+        );
+        assert_eq!(generate["input_ids"].as_array().unwrap().len(), 3);
+
+        let mut unseeded = json!({"input_ids": [1, 2], "sampling_params": {"n": 2}});
+        copy_prompt_per_choice(&mut unseeded).unwrap();
+        assert_eq!(unseeded["sampling_params"], json!({"n": 1}));
     }
 
     /// A large list field counts toward the copy budget, so `n` choices cannot
