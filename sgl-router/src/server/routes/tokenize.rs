@@ -31,8 +31,13 @@ pub struct TokenizeResponse {
 pub struct DetokenizeRequest {
     pub model: String,
     pub tokens: Vec<u32>,
-    #[serde(default)]
+    /// Defaults to true, as SGLang's `DetokenizeRequest` does.
+    #[serde(default = "default_skip_special_tokens")]
     pub skip_special_tokens: bool,
+}
+
+fn default_skip_special_tokens() -> bool {
+    true
 }
 
 #[derive(Serialize)]
@@ -264,18 +269,11 @@ mod tests {
         );
     }
 
-    /// Gap: `tokenize_round_trip` tests only `skip_special_tokens: true`.
-    /// When omitted, `#[serde(default)]` gives `false` — a different decode code-path.
-    /// This covers the default (omitted) and explicit-false routes end-to-end via HTTP.
+    /// SGLang's `DetokenizeRequest.skip_special_tokens` defaults to true: an
+    /// omitted flag drops special tokens, and only an explicit false keeps them.
     #[tokio::test]
-    async fn detokenize_skip_special_tokens_false_default() {
+    async fn detokenize_skips_special_tokens_by_default() {
         let app = crate::server::app::build_router(ctx_with_tiny());
-
-        // First tokenize to get IDs.
-        let tok_body = serde_json::to_vec(&serde_json::json!({
-            "model": "tiny", "prompt": "hello world"
-        }))
-        .unwrap();
         let tok_res = app
             .clone()
             .oneshot(
@@ -283,7 +281,7 @@ mod tests {
                     .method("POST")
                     .uri("/v1/tokenize")
                     .header("content-type", "application/json")
-                    .body(Body::from(tok_body))
+                    .body(Body::from(r#"{"model":"tiny","prompt":"hello world"}"#))
                     .unwrap(),
             )
             .await
@@ -291,69 +289,37 @@ mod tests {
         assert_eq!(tok_res.status(), StatusCode::OK);
         let tok_bytes = tok_res.into_body().collect().await.unwrap().to_bytes();
         let r: TokenizeResponse = serde_json::from_slice(&tok_bytes).unwrap();
+        // `<|endoftext|>` (id 256) is the fixture's special token.
+        let mut tokens = vec![256];
+        tokens.extend(&r.tokens);
+        tokens.push(256);
 
-        // Detokenize with skip_special_tokens omitted (defaults to false).
-        let det_body_omitted = serde_json::to_vec(&serde_json::json!({
-            "model": "tiny",
-            "tokens": r.tokens
-            // skip_special_tokens intentionally absent — must default to false
-        }))
-        .unwrap();
-        let det_res_omitted = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/detokenize")
-                    .header("content-type", "application/json")
-                    .body(Body::from(det_body_omitted))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(det_res_omitted.status(), StatusCode::OK);
-        let det_bytes_omitted = det_res_omitted
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes();
-        let d_omitted: DetokenizeResponse = serde_json::from_slice(&det_bytes_omitted).unwrap();
-        assert_eq!(
-            d_omitted.text, "hello world",
-            "detokenize with skip_special_tokens omitted (default false) must round-trip"
-        );
-
-        // Also test explicit false — must be identical to omitted.
-        let det_body_explicit = serde_json::to_vec(&serde_json::json!({
-            "model": "tiny",
-            "tokens": r.tokens,
-            "skip_special_tokens": false
-        }))
-        .unwrap();
-        let det_res_explicit = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/detokenize")
-                    .header("content-type", "application/json")
-                    .body(Body::from(det_body_explicit))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(det_res_explicit.status(), StatusCode::OK);
-        let det_bytes_explicit = det_res_explicit
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes();
-        let d_explicit: DetokenizeResponse = serde_json::from_slice(&det_bytes_explicit).unwrap();
-        assert_eq!(
-            d_explicit.text, d_omitted.text,
-            "explicit skip_special_tokens=false must produce same result as omitted"
-        );
+        for (skip, expected) in [
+            (None, "hello world"),
+            (Some(true), "hello world"),
+            (Some(false), "<|endoftext|>hello world<|endoftext|>"),
+        ] {
+            let mut body = serde_json::json!({"model": "tiny", "tokens": tokens});
+            if let Some(skip) = skip {
+                body["skip_special_tokens"] = skip.into();
+            }
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/detokenize")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let d: DetokenizeResponse = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(d.text, expected, "skip_special_tokens: {skip:?}");
+        }
     }
 
     #[tokio::test]
