@@ -188,6 +188,8 @@ class TransformersAutoMultimodalProcessor(BaseMultimodalProcessor):
         # which passes ``audio=`` to the HF processor and packs audio features
         # into MultimodalDataItem objects with the right token offsets.
         if audio_data:
+            if self.mm_tokens.audio_token is None:
+                raise ValueError("This model does not support audio input.")
             prompt = self._build_audio_prompt(input_text)
             base_output = await self.load_mm_data(
                 prompt=prompt,
