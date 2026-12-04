@@ -209,6 +209,10 @@ class TransformersAutoMultimodalProcessor(BaseMultimodalProcessor):
 
         # Load raw media
         images = self._load_images(image_data)
+        if isinstance(input_text, list):
+            # A token-id prompt: the HF processor only expands placeholders
+            # in text.
+            input_text = self._processor.tokenizer.decode(input_text)
         # TODO: video loading when needed
 
         # Apply HF processor — handles token expansion internally
