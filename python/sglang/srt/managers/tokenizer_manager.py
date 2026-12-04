@@ -649,6 +649,37 @@ def _requested_token_ids(obj: GenerateReqInput) -> Optional[list]:
     return obj.token_ids_logprob_rows
 
 
+def restore_sentencepiece_spaces(
+    tokenizer, token_ids: List[int], token_texts: List[str]
+) -> List[str]:
+    """Give a SentencePiece token's text back the space its piece starts with.
+
+    A SentencePiece decoder drops the leading space of the first token it
+    decodes, so a token decoded alone ("\u2581Paris") loses it ("Paris") and
+    logprob tokens no longer join to the output text. For a piece starting with
+    "\u2581", the token's own text is what decoding it a second time adds:
+    ``decode([id, id])`` past ``decode([id])``. Byte-level BPE pieces never
+    start with "\u2581", so their text is unchanged.
+    """
+    try:
+        pieces = tokenizer.convert_ids_to_tokens(token_ids)
+    except Exception:
+        return token_texts
+    spaced = [
+        i
+        for i, piece in enumerate(pieces)
+        if isinstance(piece, str) and piece.startswith("\u2581")
+    ]
+    if not spaced:
+        return token_texts
+    doubled = tokenizer.batch_decode([[token_ids[i], token_ids[i]] for i in spaced])
+    token_texts = list(token_texts)
+    for i, text in zip(spaced, doubled):
+        if text.startswith(token_texts[i]):
+            token_texts[i] = text[len(token_texts[i]) :]
+    return token_texts
+
+
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     """TokenizerManager is a process that tokenizes the text."""
 
@@ -4082,6 +4113,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # into one string. Wrap each ID in its own list so they decode separately.
             token_texts = self.tokenizer.batch_decode(
                 [[idx] for idx in token_logprobs_idx]
+            )
+            token_texts = restore_sentencepiece_spaces(
+                self.tokenizer, token_logprobs_idx, token_texts
             )
             return list(zip(token_logprobs_val, token_logprobs_idx, token_texts))
 
