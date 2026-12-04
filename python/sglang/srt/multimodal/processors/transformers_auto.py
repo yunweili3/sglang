@@ -11,6 +11,7 @@ from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
+from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 
 def _first_attr(obj, names: tuple[str, ...], default=None):
@@ -124,6 +125,16 @@ class TransformersAutoMultimodalProcessor(BaseMultimodalProcessor):
             videos.append(data)
         return videos
 
+    @staticmethod
+    def _is_undecodable_video(path: str) -> bool:
+        try:
+            VideoDecoderWrapper(path, device="cpu")
+        except (ImportError, MemoryError):
+            return False  # cannot tell: missing backend / OOM is not a bad payload
+        except Exception:
+            return True
+        return False
+
     def _apply_hf_processor(self, text: str, images=None, videos=None):
         """Run the HF processor on text + media and return the full output.
 
@@ -233,11 +244,20 @@ class TransformersAutoMultimodalProcessor(BaseMultimodalProcessor):
         # Apply HF processor — handles token expansion internally
         with tempfile.TemporaryDirectory(prefix="sglang_video_") as tmp_dir:
             videos = self._load_videos(video_data, tmp_dir)
-            processor_output = self._apply_hf_processor(
-                text=input_text,
-                images=images or None,
-                videos=videos or None,
-            )
+            try:
+                processor_output = self._apply_hf_processor(
+                    text=input_text,
+                    images=images or None,
+                    videos=videos or None,
+                )
+            except Exception:
+                # A payload that is not a video is the client's error, not
+                # the server's.
+                if any(
+                    isinstance(v, str) and self._is_undecodable_video(v) for v in videos
+                ):
+                    raise ValueError("Could not decode video.") from None
+                raise
 
         input_ids = processor_output["input_ids"].flatten()
 

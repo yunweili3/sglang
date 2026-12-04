@@ -30,6 +30,7 @@ class TestTransformersAutoVideoLoading(CustomTestCase):
         processor = object.__new__(TransformersAutoMultimodalProcessor)
         processor._load_images = MagicMock(return_value=[])
         processor.mm_tokens = SimpleNamespace(image_token=None)
+        processor._is_undecodable_video = MagicMock(return_value=False)
         return processor
 
     def test_hf_processor_gets_a_local_copy_not_the_client_string(self):
@@ -62,6 +63,25 @@ class TestTransformersAutoVideoLoading(CustomTestCase):
             asyncio.run(processor.process_mm_data_async(None, None, "text", request))
 
         processor._apply_hf_processor.assert_not_called()
+
+    def test_payload_that_is_not_a_video_is_a_client_error(self):
+        """The HF decoder error used to surface as a 500."""
+        processor = self._make_processor()
+        processor._apply_hf_processor = MagicMock(side_effect=RuntimeError("decode"))
+        processor._is_undecodable_video = MagicMock(return_value=True)
+        request = SimpleNamespace(video_data=[VIDEO_DATA_URL])
+
+        with self.assertRaisesRegex(ValueError, "Could not decode video"):
+            asyncio.run(processor.process_mm_data_async(None, None, "text", request))
+
+    def test_other_processor_errors_are_not_blamed_on_the_video(self):
+        processor = self._make_processor()
+        processor._apply_hf_processor = MagicMock(side_effect=RuntimeError("other"))
+        processor._is_undecodable_video = MagicMock(return_value=False)
+        request = SimpleNamespace(video_data=[VIDEO_DATA_URL])
+
+        with self.assertRaisesRegex(RuntimeError, "other"):
+            asyncio.run(processor.process_mm_data_async(None, None, "text", request))
 
     def test_decoded_frames_pass_through(self):
         processor = self._make_processor()
