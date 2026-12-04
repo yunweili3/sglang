@@ -414,6 +414,15 @@ class PenaltyRows:
             self._logit_penalties = self._build_logit_penalties()
         return self._logit_penalties
 
+    def stops_blocked_by_min_new_tokens(self) -> Optional[torch.Tensor]:
+        """[batch_size, vocab] bool, the stop tokens min_new_tokens blocks this
+        step; None when no row uses min_new_tokens."""
+        if not self.kinds & _MIN_NEW_TOKENS:
+            return None
+        additive, _ = self.logit_penalties()
+        # Only the min_new_tokens penalty adds -inf.
+        return None if additive is None else additive == float("-inf")
+
     def apply(self, logits: torch.Tensor) -> None:
         additive, scaling = self.logit_penalties()
         if additive is not None:

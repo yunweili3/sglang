@@ -4,8 +4,10 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.constrained.base_grammar_backend import GrammarMask
 from sglang.srt.sampling.penalties import PenaltyStatePool
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_pipeline import _unblock_stops_at_grammar_end
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sampling_test_utils import build_penalty_rows
 from sglang.test.test_utils import CustomTestCase
@@ -61,7 +63,50 @@ def _stacked(additive, scaling, batch_size):
     return torch.stack([additive, scaling])
 
 
+class _AllowOnly:
+    """A grammar backend whose vocab_mask is the [bs, vocab] allowed tokens."""
+
+    @staticmethod
+    def apply_vocab_mask(logits, vocab_mask):
+        logits.masked_fill_(~vocab_mask, float("-inf"))
+
+
 class TestMinNewTokens(CustomTestCase):
+    def test_completed_grammar_ends_before_min_new_tokens(self):
+        stop, other_stop = 5, 7
+        pool = _pool()
+        reqs = [
+            # Grammar completed: it allows only `stop`.
+            _req(1, min_new_tokens=4, stop_token_ids=[stop, other_stop]),
+            # Grammar still open: it allows `stop` and token 2.
+            _req(2, min_new_tokens=4, stop_token_ids=[stop]),
+            # No grammar, min_new_tokens alone.
+            _req(3, min_new_tokens=4, stop_token_ids=[stop]),
+            # Grammar completed, no min_new_tokens.
+            _req(4, stop_token_ids=[stop]),
+        ]
+        for req in reqs:
+            _admit(pool, req)
+        allowed = torch.zeros(len(reqs), VOCAB_SIZE, dtype=torch.bool)
+        allowed[0, stop] = True
+        allowed[1, [2, stop]] = True
+        allowed[2] = True
+        allowed[3, stop] = True
+        grammar_mask = GrammarMask(_AllowOnly(), allowed)
+
+        penalties = build_penalty_rows(reqs, pool)
+        logits = torch.randn(len(reqs), VOCAB_SIZE)
+        penalties.apply(logits)
+        grammar_mask.apply(logits)
+        self.assertTrue(torch.isinf(logits[0]).all())
+        _unblock_stops_at_grammar_end(logits, penalties, grammar_mask)
+
+        sampleable = torch.isfinite(logits)
+        self.assertEqual(sampleable[0].nonzero().flatten().tolist(), [stop])
+        self.assertEqual(sampleable[1].nonzero().flatten().tolist(), [2])
+        self.assertEqual((~sampleable[2]).nonzero().flatten().tolist(), [stop])
+        self.assertEqual(sampleable[3].nonzero().flatten().tolist(), [stop])
+
     def test_ignores_stop_ids_outside_vocab(self):
         pool = _pool()
         reqs = [

@@ -69,8 +69,11 @@ def build_grammar_mask(
     return GrammarMask(first_grammar, vocab_mask)
 
 
-def apply_grammar_mask(logits: torch.Tensor, sampling_info: SamplingBatchInfo) -> None:
-    """Build the step's grammar mask and apply it to the logits, in place."""
+def apply_grammar_mask(
+    logits: torch.Tensor, sampling_info: SamplingBatchInfo
+) -> Optional[GrammarMask]:
+    """Build the step's grammar mask and apply it to the logits, in place.
+    Returns the mask, None without a grammar."""
     grammar_mask = build_grammar_mask(
         sampling_info.grammars,
         vocab_size=sampling_info.vocab_size,
@@ -78,6 +81,7 @@ def apply_grammar_mask(logits: torch.Tensor, sampling_info: SamplingBatchInfo) -
     )
     if grammar_mask is not None:
         grammar_mask.apply(logits)
+    return grammar_mask
 
 
 def _traverse_tree_dfs(

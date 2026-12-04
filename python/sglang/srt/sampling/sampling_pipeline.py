@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.sampling.host_verify_tree import HostVerifyTree
+    from sglang.srt.sampling.penalties import PenaltyRows
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_observer import SamplingObserver
     from sglang.srt.sampling.verify_rows import VerifyRows
@@ -336,12 +337,33 @@ def _adjust_before_watermark(
         observer.before_grammar(logits, sampling_info) if observer is not None else None
     )
     if rows is None:
-        apply_grammar_mask(logits, sampling_info)
+        step_grammar_mask = apply_grammar_mask(logits, sampling_info)
+        if step_grammar_mask is not None and penalties is not None:
+            _unblock_stops_at_grammar_end(logits, penalties, step_grammar_mask)
     elif grammar_mask is not None:
         grammar_mask.apply(logits)
     rows_per_request = 1 if rows is None else rows.width
     apply_logit_bias(logits, sampling_info, rows_per_request=rows_per_request)
     return observer_state
+
+
+def _unblock_stops_at_grammar_end(
+    logits: torch.Tensor, penalties: PenaltyRows, grammar_mask: GrammarMask
+) -> None:
+    """Let a completed grammar end the request before min_new_tokens.
+
+    min_new_tokens blocks the stop tokens, and a grammar that has matched its
+    whole root allows nothing else: the row has no token left, the sampler
+    returns one the grammar rejects, and the request fails with a 500. Such a
+    row gets back the stop tokens the grammar allows. Runs after the penalty
+    and the grammar mask, in place, without a host sync.
+    """
+    blocked = penalties.stops_blocked_by_min_new_tokens()
+    if blocked is None:
+        return
+    no_token_left = (logits == float("-inf")).all(dim=1, keepdim=True)
+    logits.masked_fill_(no_token_left & blocked, 0.0)
+    grammar_mask.apply(logits)
 
 
 def _adjust_after_watermark(
