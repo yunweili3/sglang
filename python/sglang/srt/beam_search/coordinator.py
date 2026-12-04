@@ -194,6 +194,21 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return "Beam search does not support stop strings/regex yet; use stop_token_ids."
         if user_params.min_new_tokens > 0:
             return "Beam search does not support min_new_tokens yet."
+        # Beams are scored on the raw log-probabilities, so nothing that
+        # rewrites the logits takes part in the search.
+        if user_params.logit_bias:
+            return "Beam search does not support logit_bias."
+        if (
+            user_params.repetition_penalty != 1.0
+            or user_params.frequency_penalty != 0.0
+            or user_params.presence_penalty != 0.0
+        ):
+            return (
+                "Beam search does not support repetition_penalty, "
+                "frequency_penalty or presence_penalty."
+            )
+        if req.custom_logit_processor is not None:
+            return "Beam search does not support custom logit processors."
         if user_params.n > beam_width:
             return f"n ({user_params.n}) cannot exceed beam_width ({beam_width})."
         if (
