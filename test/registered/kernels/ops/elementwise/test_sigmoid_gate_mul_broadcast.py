@@ -82,5 +82,22 @@ def test_sigmoid_gate_mul_broadcast_contiguous_output():
     assert out.is_contiguous()
 
 
+def test_sigmoid_gate_mul_broadcast_strided_inputs():
+    # x is the leading columns of a wider buffer; gate is one column of a table.
+    from sglang.kernels.ops.elementwise.elementwise import (
+        sigmoid_gate_mul_broadcast,
+    )
+
+    bs, hidden = 17, 512
+    torch.manual_seed(0)
+    x = torch.randn(bs, 2 * hidden, dtype=torch.float32, device=DEVICE)[:, :hidden]
+    gate = torch.randn(bs, 3, dtype=torch.float32, device=DEVICE)[:, 1:2]
+    assert not x.is_contiguous() and not gate.is_contiguous()
+    ref = x * torch.sigmoid(gate)
+    for x_in, gate_in in ((x, gate.contiguous()), (x.contiguous(), gate), (x, gate)):
+        out = sigmoid_gate_mul_broadcast(x_in, gate_in)
+        torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-6)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -109,5 +109,55 @@ def test_sigmoid_gate_mul_head_strided_gate_round_sigmoid_is_bit_exact():
     assert torch.equal(out, ref)
 
 
+@pytest.mark.parametrize("inplace", [False, True])
+def test_sigmoid_gate_mul_strided_attn_output(inplace):
+    # attn_output is the leading columns of a wider buffer (row stride > hidden).
+    from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+    num_tokens, hidden = 37, 512
+    torch.manual_seed(0)
+    wide = torch.randn(num_tokens, 2 * hidden, dtype=torch.bfloat16, device=DEVICE)
+    gate = torch.randn(num_tokens, hidden, dtype=torch.bfloat16, device=DEVICE)
+    x = wide[:, :hidden]
+    assert not x.is_contiguous()
+    ref = x * torch.sigmoid(gate)
+    untouched = wide[:, hidden:].clone()
+    out = fused_sigmoid_mul(x, gate, inplace=inplace, round_sigmoid=True)
+    assert torch.equal(out, ref)
+    assert torch.equal(wide[:, hidden:], untouched)
+    if inplace:
+        assert out is x
+        assert torch.equal(wide[:, :hidden], ref)
+
+
+def test_sigmoid_gate_mul_strided_3d_inputs():
+    # Same-shape 3D views: both tensors are the first half of every head.
+    from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+    num_tokens, num_heads, head_dim = 9, 4, 64
+    torch.manual_seed(0)
+    shape = (num_tokens, num_heads, 2 * head_dim)
+    x = torch.randn(shape, dtype=torch.bfloat16, device=DEVICE).chunk(2, dim=-1)[0]
+    gate = torch.randn(shape, dtype=torch.bfloat16, device=DEVICE).chunk(2, dim=-1)[0]
+    ref = x * torch.sigmoid(gate)
+    assert torch.equal(fused_sigmoid_mul(x, gate, round_sigmoid=True), ref)
+
+
+def test_sigmoid_gate_mul_gate_with_strided_head_dim():
+    # A 3D gate whose head_dim axis is itself strided (every other column).
+    from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+    num_tokens, num_heads, head_dim = 9, 4, 64
+    torch.manual_seed(0)
+    gate = torch.randn(
+        num_tokens, num_heads, 2 * head_dim, dtype=torch.bfloat16, device=DEVICE
+    )[:, :, ::2]
+    x = torch.randn(
+        num_tokens, num_heads * head_dim, dtype=torch.bfloat16, device=DEVICE
+    )
+    ref = x * torch.sigmoid(gate.reshape(num_tokens, -1))
+    assert torch.equal(fused_sigmoid_mul(x, gate, round_sigmoid=True), ref)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

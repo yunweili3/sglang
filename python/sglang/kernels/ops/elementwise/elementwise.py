@@ -80,11 +80,19 @@ def fused_sigmoid_mul(
     ``round_sigmoid`` rounds the sigmoid to the gate dtype before the multiply,
     matching the two-op torch spelling bit for bit.
     """
+    # The kernel walks attn_output (and the output) as a dense row-major
+    # buffer, so a strided view is packed first and written back when in place.
+    target = attn_output
+    if not attn_output.is_contiguous():
+        attn_output = attn_output.contiguous()
     if gate.ndim == 3 and attn_output.ndim == 2:
         # Strided gate path: gate is 3D (num_tokens, num_heads, head_dim)
         num_tokens, num_heads, head_dim = gate.shape
         hidden_dim = num_heads * head_dim
         assert attn_output.shape == (num_tokens, hidden_dim)
+        # Only the row and head strides are passed; head_dim must be dense.
+        if gate.stride(2) != 1:
+            gate = gate.contiguous()
         gate_stride_row = gate.stride(0)
         gate_stride_head = gate.stride(1)
     else:
@@ -100,6 +108,8 @@ def fused_sigmoid_mul(
             assert gate.stride(1) == 1, "a 2D gate must have inner stride 1"
             gate_stride_row = gate.stride(0)
         else:
+            if not gate.is_contiguous():
+                gate = gate.contiguous()
             gate_stride_row = hidden_dim
         gate_stride_head = hidden_dim
 
@@ -129,7 +139,12 @@ def fused_sigmoid_mul(
         **kwargs,
         **pdl_kwargs,
     )
-    return (q, s) if quant else out
+    if quant:
+        return q, s
+    if inplace and out is not target:
+        target.copy_(out)
+        return target
+    return out
 
 
 @triton.jit
@@ -158,6 +173,12 @@ def _sigmoid_gate_mul_broadcast_kernel(
 def sigmoid_gate_mul_broadcast(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     """Compute ``x * sigmoid(gate)`` where gate is (N, 1) and x is (N, D)."""
     bs, hidden_dim = x.shape
+    assert gate.numel() == bs, "gate must hold one value per row of x"
+    # The kernel reads x row-major and gate with unit stride.
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not gate.is_contiguous():
+        gate = gate.contiguous()
     out = torch.empty_like(x)
     BLOCK_SIZE = triton.next_power_of_2(hidden_dim)
     max_warps = 16 if _is_hip else 32
