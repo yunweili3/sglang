@@ -1426,15 +1426,6 @@ fn shape_unary(
         .filter(|value| !value.is_null());
     if let Some(choice) = choice {
         let message = choice.message;
-        if let Some(reasoning) = message.reasoning_content.filter(|r| !r.is_empty()) {
-            output.push(reasoning_item(
-                &format!("rs_{}", random_hex()),
-                &reasoning,
-                "completed",
-                reasoning_summary,
-                encrypted_reasoning,
-            ));
-        }
         let calls = message.tool_calls.unwrap_or_default();
         let content = match message.content {
             Some(ChatCompletionMessageContent::Text(text)) => text,
@@ -1443,6 +1434,23 @@ fn shape_unary(
             }
             None => String::new(),
         };
+        // Python's `_output_items`: at the token limit, the item being written
+        // is `incomplete` (the message, or the reasoning when no answer started).
+        let cut =
+            status_from_finish_reason(finish_reason.as_ref()) == "incomplete" && calls.is_empty();
+        if let Some(reasoning) = message.reasoning_content.filter(|r| !r.is_empty()) {
+            output.push(reasoning_item(
+                &format!("rs_{}", random_hex()),
+                &reasoning,
+                if cut && content.is_empty() {
+                    "incomplete"
+                } else {
+                    "completed"
+                },
+                reasoning_summary,
+                encrypted_reasoning,
+            ));
+        }
         if !content.is_empty() {
             let logprobs = match choice.logprobs.and_then(|l| l.content) {
                 Some(entries) => Value::Array(
@@ -1471,7 +1479,7 @@ fn shape_unary(
                     "commentary"
                 },
                 logprobs,
-                "completed",
+                if cut { "incomplete" } else { "completed" },
             ));
         }
         for call in calls {
@@ -1576,6 +1584,12 @@ impl StreamState {
 
     /// Close whatever item is open, emitting its done events.
     fn close_open(&mut self) -> Vec<ResponsesEvent> {
+        self.close_open_as("completed")
+    }
+
+    /// [`Self::close_open`] with the status an open reasoning or message item
+    /// ends with: `incomplete` when the token limit cut it off.
+    fn close_open_as(&mut self, text_status: &'static str) -> Vec<ResponsesEvent> {
         let mut events = Vec::new();
         let Some(open) = self.open.take() else {
             return events;
@@ -1614,7 +1628,7 @@ impl StreamState {
                 let item = reasoning_item(
                     &id,
                     &text,
-                    "completed",
+                    text_status,
                     self.reasoning_summary,
                     self.encrypted_reasoning,
                 );
@@ -1632,7 +1646,7 @@ impl StreamState {
                     "item_id": id, "output_index": index, "content_index": 0,
                     "part": {"type": "output_text", "text": text, "annotations": [], "logprobs": null}
                 })));
-                let item = message_item(&id, &text, "final_answer", Value::Null, "completed");
+                let item = message_item(&id, &text, "final_answer", Value::Null, text_status);
                 events.push(self.event(
                     "response.output_item.done",
                     json!({"output_index": index, "item": item}),
@@ -1887,8 +1901,22 @@ impl StreamState {
     }
 
     fn finish(&mut self) -> Vec<ResponsesEvent> {
-        let mut events = self.close_open();
         let status = status_from_finish_reason(self.finish_reason.as_ref());
+        // The item still open was being written when generation stopped: at the
+        // token limit it is cut off, as in the unary shape (calls keep theirs).
+        let has_calls = matches!(self.open, Some(OpenItem::ToolCall { .. }))
+            || self.done.iter().any(|item| {
+                matches!(
+                    item["type"].as_str(),
+                    Some("function_call" | "custom_tool_call")
+                )
+            });
+        let text_status = if status == "incomplete" && !has_calls {
+            "incomplete"
+        } else {
+            "completed"
+        };
+        let mut events = self.close_open_as(text_status);
         let error =
             (status == "failed").then(|| error_from_finish_reason(self.finish_reason.as_ref()));
         let output = std::mem::take(&mut self.done);
@@ -2107,6 +2135,114 @@ mod tests {
                 .1,
             None
         );
+    }
+
+    fn test_echo() -> Echo {
+        Echo {
+            id: "resp_x".into(),
+            created_at: 0,
+            model: Some("m".into()),
+            parallel_tool_calls: true,
+            tool_choice: json!("auto"),
+            tools: json!([]),
+            instructions: None,
+            max_output_tokens: Some(4),
+            reasoning: Value::Null,
+            store: Some(false),
+            temperature: None,
+            text: None,
+            top_p: None,
+            truncation: None,
+            user: None,
+            metadata: json!({}),
+        }
+    }
+
+    fn statuses(output: &Value) -> Vec<(String, String)> {
+        output
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                let field = |key: &str| item[key].as_str().unwrap_or_default().to_owned();
+                (field("type"), field("status"))
+            })
+            .collect()
+    }
+
+    /// Python's `_output_items`: at the token limit the item being written is
+    /// `incomplete` (the message, or the reasoning when no answer started);
+    /// an earlier item and a normal stop stay `completed`.
+    #[test]
+    fn unary_item_cut_at_the_token_limit_is_incomplete() {
+        let shape = |reasoning: Option<&str>, content: Option<&str>, finish: &str| {
+            let chat: CreateChatCompletionResponse = serde_json::from_value(json!({
+                "id": "c", "object": "chat.completion", "created": 0, "model": "m",
+                "choices": [{"index": 0, "finish_reason": finish, "message": {
+                    "role": "assistant", "content": content, "reasoning_content": reasoning
+                }}],
+            }))
+            .unwrap();
+            statuses(&shape_unary(chat, &test_echo(), &HashSet::new(), false, false)["output"])
+        };
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(
+            shape(Some("think"), Some("1, 2,"), "length"),
+            [
+                pair("reasoning", "completed"),
+                pair("message", "incomplete")
+            ]
+        );
+        assert_eq!(
+            shape(Some("think"), None, "length"),
+            [pair("reasoning", "incomplete")]
+        );
+        assert_eq!(
+            shape(Some("think"), Some("done"), "stop"),
+            [pair("reasoning", "completed"), pair("message", "completed")]
+        );
+    }
+
+    /// The streamed item still open at the token limit closes `incomplete`, in
+    /// its done event and in the final response.
+    #[tokio::test]
+    async fn streamed_item_cut_at_the_token_limit_is_incomplete() {
+        for (finish, expected) in [("length", "incomplete"), ("stop", "completed")] {
+            let chunk = |delta: Value, finish: Option<&str>| {
+                json!({
+                    "id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                })
+                .to_string()
+            };
+            let frames = vec![
+                chunk(json!({"role": "assistant", "content": "1, 2,"}), None),
+                chunk(json!({"content": " 3"}), Some(finish)),
+                "[DONE]".to_owned(),
+            ];
+            let events: Vec<ResponsesEvent> = responses_events(
+                futures::stream::iter(frames),
+                test_echo(),
+                HashSet::new(),
+                false,
+                false,
+            )
+            .collect()
+            .await;
+            let done: Vec<&Value> = events
+                .iter()
+                .filter(|(kind, payload)| {
+                    kind == "response.output_item.done" && payload["item"]["type"] == "message"
+                })
+                .map(|(_, payload)| &payload["item"]["status"])
+                .collect();
+            assert_eq!(done, [&json!(expected)], "{finish}");
+            let (_, last) = events.last().unwrap();
+            assert_eq!(
+                last["response"]["output"][0]["status"], expected,
+                "{finish}"
+            );
+        }
     }
 
     /// Encrypted reasoning round-trips through Python's scheme.

@@ -1296,6 +1296,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             calls,
             incomplete_calls,
             output_logprobs,
+            truncated=self._status_from_finish_reason(finish_reason) == "incomplete",
         )
 
     def _parse_text_output(
@@ -1376,8 +1377,16 @@ class OpenAIServingResponses(OpenAIServingChat):
         calls: list[ToolCallItem],
         incomplete_calls: set[int],
         output_logprobs: Optional[list],
+        truncated: bool = False,
     ) -> list:
-        """Output items for the reasoning, the content and the calls."""
+        """Output items for the reasoning, the content and the calls.
+
+        When generation stopped at the token limit, the item it was writing is
+        ``incomplete`` (OpenAI's item status; the harmony stream does the same):
+        the message, or the reasoning when no answer started. A cut-off call is
+        marked through ``incomplete_calls``.
+        """
+        cut = truncated and not calls
         output_items = []
         if reasoning_content:
             output_items.append(
@@ -1385,7 +1394,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request,
                     reasoning_content,
                     item_id=f"rs_{random_uuid()}",
-                    status="completed",
+                    status="incomplete" if cut and not content else "completed",
                 )
             )
         if content:
@@ -1401,7 +1410,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 id=f"msg_{random_uuid()}",
                 content=[output_text],
                 role="assistant",
-                status="completed",
+                status="incomplete" if cut else "completed",
                 type="message",
             )
             output_items.append(message)
@@ -2883,7 +2892,7 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         wants_summary = self._wants_reasoning_summary(request)
 
-        def _close_reasoning_item():
+        def _close_reasoning_item(status: str = "completed"):
             if not reasoning_state["open"]:
                 return []
             text = reasoning_state["text"]
@@ -2891,7 +2900,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 request,
                 text,
                 item_id=reasoning_state["item_id"],
-                status="completed",
+                status=status,
             )
             events: list = []
             if wants_summary:
@@ -2971,7 +2980,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
             return item_id
 
-        def _close_message_item():
+        def _close_message_item(status: str = "completed"):
             if not message_state["open"]:
                 return []
             text = message_state["text"]
@@ -2983,7 +2992,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 type="message",
                 role="assistant",
                 content=[text_content],
-                status="completed",
+                status=status,
                 phase="final_answer",
             )
             events = [
@@ -3500,9 +3509,17 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
             return
 
-        for ev in _close_reasoning_item():
+        # The items still open were being written when generation stopped; at
+        # the token limit they are cut off (as the non-streaming items are).
+        open_status = (
+            "incomplete"
+            if self._status_from_finish_reason(finish_reason) == "incomplete"
+            and not tool_call_states
+            else "completed"
+        )
+        for ev in _close_reasoning_item(open_status):
             yield ev
-        for ev in _close_message_item():
+        for ev in _close_message_item(open_status):
             yield ev
         for tool_index in list(tool_call_states):
             for ev in _close_tool_call_state(tool_index):
