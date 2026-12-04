@@ -106,7 +106,10 @@ from sglang.srt.entrypoints.openai.serving_chat import (
     _incomplete_tool_call_indices,
 )
 from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, ToolServer
-from sglang.srt.entrypoints.openai.utils import to_openai_style_logprobs
+from sglang.srt.entrypoints.openai.utils import (
+    _is_byte_level_tokenizer,
+    token_id_to_bytes,
+)
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
@@ -214,32 +217,39 @@ def _tool_search_call(
     )
 
 
-def _build_output_text_logprobs(meta_info: dict) -> list[Logprob]:
-    """Reshape decoded ``meta_info`` logprobs into the Responses logprob type,
-    covering every generated token."""
-    decoded = to_openai_style_logprobs(
-        output_token_logprobs=meta_info.get("output_token_logprobs"),
-        output_top_logprobs=meta_info.get("output_top_logprobs"),
-    )
-    top_lists = decoded.top_logprobs or []
+def _build_output_text_logprobs(meta_info: dict, tokenizer: Any) -> list[Logprob]:
+    """Reshape the engine's ``(logprob, token_id, token_text)`` triples into the
+    Responses logprob type, covering every generated token.
+
+    The token text is a display string in which a fragment of a multi-byte
+    character reads as U+FFFD, so on a byte-level tokenizer ``bytes`` comes from
+    the token id (as chat's ``_build_token_logprobs_from_raw`` does); the top
+    candidates stay a list, so fragments that display alike are all kept.
+    """
+    byte_level = _is_byte_level_tokenizer(tokenizer)
+
+    def token_bytes(token_id: Any, text: Optional[str]) -> list[int]:
+        raw = token_id_to_bytes(tokenizer, token_id) if byte_level else None
+        return raw if raw is not None else list((text or "").encode("utf-8"))
+
+    selected = meta_info.get("output_token_logprobs") or []
+    top_rows = meta_info.get("output_top_logprobs") or []
     logprobs: list[Logprob] = []
-    for index, (token, logprob) in enumerate(
-        zip(decoded.tokens, decoded.token_logprobs)
-    ):
-        top_entry = top_lists[index] if index < len(top_lists) else None
+    for index, (logprob, token_id, text) in enumerate(selected):
+        top_row = top_rows[index] if index < len(top_rows) else None
         top_logprobs = [
             LogprobTopLogprob(
-                token=top_token,
+                token=top_text or "",
                 logprob=top_logprob,
-                bytes=list(top_token.encode("utf-8")),
+                bytes=token_bytes(top_id, top_text),
             )
-            for top_token, top_logprob in (top_entry or {}).items()
+            for top_logprob, top_id, top_text in (top_row or [])
         ]
         logprobs.append(
             Logprob(
-                token=token,
+                token=text or "",
                 logprob=logprob,
-                bytes=list(token.encode("utf-8")),
+                bytes=token_bytes(token_id, text),
                 top_logprobs=top_logprobs,
             )
         )
@@ -1021,7 +1031,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 meta_info = final_res.meta_info
 
             output_logprobs = (
-                _build_output_text_logprobs(meta_info)
+                _build_output_text_logprobs(meta_info, tokenizer)
                 if request.is_include_output_logprobs() and isinstance(meta_info, dict)
                 else None
             )
