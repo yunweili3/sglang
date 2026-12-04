@@ -615,7 +615,17 @@ impl ChatFormatter {
         let (prompt, prefix) = self.render_parts(request)?;
         let mut ids = match prompt.encode_segments() {
             Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
-            Some(segments) => tokenizer.encode_segments(&segments)?.token_ids().to_vec(),
+            Some(segments) if self.processor.is_some() => {
+                tokenizer.encode_segments(&segments)?.token_ids().to_vec()
+            }
+            // An HF Jinja render: SGLang encodes the rendered text as one string
+            // (`apply_chat_template(tokenize=True)`), so a special-token spelling in
+            // message text becomes that token, as the engine's own render gives.
+            // Dynamo's segments would keep message text ordinary.
+            Some(_) => tokenizer
+                .encode_segments(&[EncodeSegment::new(prompt.as_str(), true)])?
+                .token_ids()
+                .to_vec(),
             None => super::adapter::encode(tokenizer, prompt.as_str())?,
         };
         if !prefix.is_empty() {

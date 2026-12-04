@@ -193,6 +193,18 @@ fn chat_render_parity_matrix() {
                 let rendered = adapter::decode_complete(&tokenizer, &tokens.ids, false).unwrap();
                 let expected =
                     adapter::decode_complete(&tokenizer, &case.expected_token_ids, false).unwrap();
+                // Only a fixture whose prompt carries a date may drift, and only in
+                // it. A dateless prompt must match id for id: a special-token
+                // spelling encoded as text decodes to the same string.
+                assert_ne!(
+                    mask_dates(&expected),
+                    expected,
+                    "ID DRIFT on {}/{}: {:?} != {:?}",
+                    fixture.model_id,
+                    case.shape,
+                    tokens.ids,
+                    case.expected_token_ids
+                );
                 assert_eq!(
                     mask_dates(&rendered),
                     mask_dates(&expected),

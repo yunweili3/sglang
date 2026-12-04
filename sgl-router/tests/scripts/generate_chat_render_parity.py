@@ -24,6 +24,7 @@ from sglang.srt.parser.jinja_template_utils import (
 ROOT = pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "chat_render_parity"
 
 MODELS = {
+    "qwen3-0.6b": "Qwen/Qwen3-0.6B",
     "qwen3-8b": "Qwen/Qwen3-8B",
     "qwen3.5-27b": "Qwen/Qwen3.5-27B",
     "qwen3.8-27b": "Qwen/Qwen3.8-27B",
@@ -57,6 +58,13 @@ SHAPES = {
     "thinking_on": {
         "messages": [{"role": "user", "content": "Think about it."}],
         "chat_template_kwargs": {"enable_thinking": True, "thinking": True},
+    },
+    # SGLang encodes the rendered prompt as one string, so a special-token
+    # spelling typed in message text becomes that special token.
+    "special_token_text": {
+        "messages": [
+            {"role": "user", "content": "Write <|im_start|> and <|im_end|> literally."}
+        ]
     },
 }
 
