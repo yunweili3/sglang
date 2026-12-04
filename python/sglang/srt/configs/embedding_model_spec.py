@@ -146,6 +146,8 @@ _EMBEDDING_ARCHITECTURES = {
     ),
 }
 
+_MODERNBERT_ARCHITECTURES = {"ModernBertModel", "ModernBertForMaskedLM"}
+
 _CLASSIFICATION_ARCHITECTURES = {
     "BertForSequenceClassification",
     "LlamaForSequenceClassification",
@@ -222,6 +224,30 @@ def _embedding_nemotron3_spec() -> EmbeddingModelSpec:
         safe_disable_chunked_prefill=True,
         safe_disable_kv_cache=True,
         encoder_only_attention=True,
+    )
+
+
+def _modernbert_spec() -> EmbeddingModelSpec:
+    # Every layer attends in both directions, so a cached prefix or a split
+    # prefill would leave tokens blind to the rest of the input.
+    return EmbeddingModelSpec(
+        family="modernbert",
+        task=EmbeddingTask.EMBED,
+        execution=EmbeddingExecution.ENCODER_ONLY,
+        attention=AttentionPattern.BIDIRECTIONAL,
+        pooling=PoolingStrategy.LAST,
+        normalize=True,
+        postprocessor="model_defined",
+        tokenizer_special_tokens="model_default",
+        supports_dimensions=False,
+        supports_token_embeddings=False,
+        supports_multimodal=False,
+        requires_embedding_flag=False,
+        auto_enable_embedding=True,
+        bidirectional_attention=True,
+        bcg_prefill_policy=BCGPrefillPolicy.DEFAULT,
+        safe_disable_radix_cache=True,
+        safe_disable_chunked_prefill=True,
     )
 
 
@@ -337,6 +363,9 @@ def resolve_embedding_model_spec(
 
     if "EmbeddingNemotron3Model" in architecture_set:
         return _embedding_nemotron3_spec()
+
+    if architecture_set & _MODERNBERT_ARCHITECTURES:
+        return _modernbert_spec()
 
     if architecture_set & _CLASSIFICATION_ARCHITECTURES:
         return _classification_spec(

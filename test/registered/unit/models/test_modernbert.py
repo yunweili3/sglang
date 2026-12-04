@@ -6,6 +6,12 @@ from unittest.mock import patch
 
 from transformers import ModernBertConfig
 
+from sglang.srt.configs.embedding_model_spec import (
+    AttentionPattern,
+    EmbeddingExecution,
+    PoolingStrategy,
+    resolve_embedding_model_spec,
+)
 from sglang.srt.configs.model_config import mixed_sliding_layer_types
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.model_runner_components.layer_setup import (
@@ -93,6 +99,24 @@ class TestModernBert(CustomTestCase):
             hf_config=SimpleNamespace(architectures=["ModernBertModel"]),
         )
         check_layer_types_hybrid_swa_split(model=model, model_config=model_config)
+
+    def test_embedding_spec_disables_prefix_reuse(self):
+        """Every token attends to the whole input, so the server must neither
+        reuse a cached prefix nor split the prefill into chunks."""
+        for architecture in ("ModernBertModel", "ModernBertForMaskedLM"):
+            with self.subTest(architecture=architecture):
+                spec = resolve_embedding_model_spec(
+                    [architecture],
+                    is_embedding_requested=False,
+                    is_embedding_gemma=False,
+                )
+                self.assertEqual(spec.family, "modernbert")
+                self.assertEqual(spec.execution, EmbeddingExecution.ENCODER_ONLY)
+                self.assertEqual(spec.attention, AttentionPattern.BIDIRECTIONAL)
+                self.assertEqual(spec.pooling, PoolingStrategy.LAST)
+                self.assertTrue(spec.auto_enable_embedding)
+                self.assertTrue(spec.safe_disable_radix_cache)
+                self.assertTrue(spec.safe_disable_chunked_prefill)
 
 
 if __name__ == "__main__":
