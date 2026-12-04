@@ -14,7 +14,10 @@ import pytest
 import torch
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
-from sglang.multimodal_gen.runtime.entrypoints.utils import _sample_to_uint8_frames
+from sglang.multimodal_gen.runtime.entrypoints.utils import (
+    _sample_to_uint8_frames,
+    _video_quality,
+)
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler, _DeferredOutput
@@ -353,3 +356,13 @@ def test_idle_wait_without_pending_finalize_polls_the_socket():
     scheduler._wait_idle(0.25)
 
     assert polls == [(250.0, True)]
+
+
+@pytest.mark.parametrize(
+    "output_compression, expected",
+    [(None, 5), (0, 1), (5, 1), (10, 1), (55, 5.5), (100, 10)],
+)
+def test_video_quality_stays_within_encoder_range(output_compression, expected):
+    # The encoders take 1-10; every documented output_compression (0-100) must map
+    # into it instead of failing the job after generation.
+    assert _video_quality(output_compression) == expected

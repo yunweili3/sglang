@@ -44,6 +44,14 @@ from sglang.srt.observability.trace import TraceReqContext
 
 logger = init_logger(__name__)
 
+
+def _video_quality(output_compression: Optional[int]) -> float:
+    """Map output_compression (0-100) to the video encoders' 1-10 quality scale."""
+    if output_compression is None:
+        return 5
+    return min(10.0, max(1.0, output_compression / 10))
+
+
 _MAX_CACHED_CUDA_VIDEO_BUFFER_BYTES = 1024 * 1024 * 1024
 _MAX_CUDA_VIDEO_CONVERSION_CHUNK_BYTES = 128 * 1024 * 1024
 _MAX_PARALLEL_CUDA_VIDEO_SAVES = 2
@@ -347,7 +355,7 @@ class CudaVideoEncoder:
             return False
         if os.path.splitext(save_file_path)[1].lower() != ".mp4":
             return False
-        quality = output_compression / 10 if output_compression is not None else 5
+        quality = _video_quality(output_compression)
         return 1 <= quality <= 10
 
     @classmethod
@@ -379,7 +387,7 @@ class CudaVideoEncoder:
             output_compression=output_compression,
         ):
             return None
-        quality = output_compression / 10 if output_compression is not None else 5
+        quality = _video_quality(output_compression)
         crf = int((1 - quality / 10.0) * 51)
         deferred_audio = audio if callable(audio) else None
         audio_np = None if deferred_audio else _normalize_audio_to_numpy(audio)
@@ -1161,7 +1169,7 @@ def save_materialized_output(
 
     os.makedirs(os.path.dirname(save_file_path), exist_ok=True)
     if data_type == DataType.VIDEO:
-        quality = output_compression / 10 if output_compression is not None else 5
+        quality = _video_quality(output_compression)
         saved_with_audio = _try_save_video_with_audio(
             save_file_path=save_file_path,
             frames=materialized.frames,

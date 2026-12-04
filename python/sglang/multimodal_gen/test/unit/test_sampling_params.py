@@ -114,6 +114,16 @@ class TestSamplingParamsValidate(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "skip_softmax_params"):
                     SamplingParams(skip_softmax_params=params)
 
+    def test_output_compression_must_be_within_documented_range(self):
+        for value in (0, 5, 100):
+            with self.subTest(value=value):
+                params = SamplingParams(output_compression=value)
+                self.assertEqual(params.output_compression, value)
+        for value in (-5, 101, 500, True, 50.5, "50"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, r"output_compression"):
+                    SamplingParams(output_compression=value)
+
     def test_seed_accepts_int_or_non_empty_int_list(self):
         self.assertEqual(SamplingParams(seed=7).seed, 7)
         self.assertEqual(SamplingParams(seed=[7, 8]).seed, [7, 8])

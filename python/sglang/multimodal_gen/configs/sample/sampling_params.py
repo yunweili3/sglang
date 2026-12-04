@@ -776,6 +776,14 @@ class SamplingParams:
                     f"num_inference_steps must be a positive int, got {self.num_inference_steps!r}"
                 )
 
+        if self.output_compression is not None and (
+            isinstance(self.output_compression, bool)
+            or not isinstance(self.output_compression, int)
+            or not 0 <= self.output_compression <= 100
+        ):
+            raise ValueError(
+                f"output_compression must be an int in [0, 100], got {self.output_compression!r}"
+            )
         validate_frame_interpolation_exp(self.frame_interpolation_exp)
 
         if self.progressive_mode not in ("fullres", "dct", "dct_rewind"):
