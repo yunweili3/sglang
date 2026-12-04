@@ -20,7 +20,7 @@ render = [
     "dep:deepseek-recipe-encoding",
     "dep:tokenizers",
 ]
-tokenizer = ["dep:dynamo-tokenizers"]
+tokenizer = ["dep:dynamo-tokenizers", "dep:tokenizers"]
 # OpenAI endpoints served through `/generate`.
 openai = ["dep:regex", "dep:uuid", "dep:sglang-api-types"]
 
