@@ -11,7 +11,7 @@ from typing import AsyncIterator, Union
 
 import orjson
 from fastapi import Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import ORJSONResponse, StreamingResponse
 
 from sglang.srt.entrypoints.ollama.protocol import (
     OllamaChatRequest,
@@ -26,6 +26,21 @@ from sglang.srt.entrypoints.ollama.protocol import (
     OllamaTagsResponse,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
+
+_NUMERIC_OPTIONS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "num_predict",
+    "presence_penalty",
+    "frequency_penalty",
+    "seed",
+)
+
+
+def _request_error(message: str) -> ORJSONResponse:
+    """A rejected request, in Ollama's error shape."""
+    return ORJSONResponse(content={"error": message}, status_code=400)
 
 
 class OllamaServing:
@@ -43,6 +58,21 @@ class OllamaServing:
         sampling_params = {}
 
         if options:
+            # A wrongly typed option is the client's error, not a crash later on.
+            for name in _NUMERIC_OPTIONS:
+                value = options.get(name)
+                if value is not None and (
+                    isinstance(value, bool) or not isinstance(value, (int, float))
+                ):
+                    raise ValueError(f"options.{name} must be a number, got {value!r}")
+            stop = options.get("stop")
+            if stop is not None and not (
+                isinstance(stop, str)
+                or (isinstance(stop, list) and all(isinstance(s, str) for s in stop))
+            ):
+                raise ValueError(
+                    f"options.stop must be a string or a list of strings, got {stop!r}"
+                )
             # Map Ollama options to SGLang params
             param_mapping = {
                 "temperature": "temperature",
@@ -71,6 +101,26 @@ class OllamaServing:
         """Handle /api/chat endpoint."""
         model_name = self.tokenizer_manager.served_model_name
 
+        # Ollama loads the model for a request with no messages and answers done,
+        # as /api/generate does for an empty prompt.
+        if not request.messages:
+            empty_response = OllamaChatResponse(
+                model=model_name,
+                created_at=self._get_timestamp(),
+                message=OllamaMessage(role="assistant", content=""),
+                done=True,
+                done_reason="stop",
+            )
+            if request.stream:
+
+                async def empty_stream() -> AsyncIterator[bytes]:
+                    yield orjson.dumps(empty_response.model_dump()) + b"\n"
+
+                return StreamingResponse(
+                    empty_stream(), media_type="application/x-ndjson"
+                )
+            return empty_response
+
         # Convert messages to SGLang format
         messages = [
             {"role": msg.role, "content": msg.content} for msg in request.messages
@@ -84,24 +134,26 @@ class OllamaServing:
             return_dict=False,
         )
 
-        # Convert options to sampling params
-        sampling_params = self._convert_options_to_sampling_params(request.options)
+        try:
+            # Convert options to sampling params
+            sampling_params = self._convert_options_to_sampling_params(request.options)
 
-        # Create SGLang request with input_ids
-        gen_request = GenerateReqInput(
-            input_ids=prompt_ids,
-            sampling_params=sampling_params,
-            stream=request.stream,
-        )
-
-        if request.stream:
-            return await self._stream_chat_response(
-                gen_request, raw_request, model_name
+            # Create SGLang request with input_ids
+            gen_request = GenerateReqInput(
+                input_ids=prompt_ids,
+                sampling_params=sampling_params,
+                stream=request.stream,
             )
-        else:
+
+            if request.stream:
+                return await self._stream_chat_response(
+                    gen_request, raw_request, model_name
+                )
             return await self._generate_chat_response(
                 gen_request, raw_request, model_name
             )
+        except ValueError as e:
+            return _request_error(str(e))
 
     async def _generate_chat_response(
         self, gen_request: GenerateReqInput, raw_request: Request, model_name: str
@@ -134,12 +186,19 @@ class OllamaServing:
         self, gen_request: GenerateReqInput, raw_request: Request, model_name: str
     ) -> StreamingResponse:
         """Generate streaming chat response."""
+        chunks = self.tokenizer_manager.generate_request(gen_request, raw_request)
+        # A rejected request fails on its first chunk: await it before the 200
+        # starts, so the caller answers it as a 400 rather than an empty stream.
+        first = await chunks.__anext__()
+
+        async def all_chunks():
+            yield first
+            async for chunk in chunks:
+                yield chunk
 
         async def generate_stream() -> AsyncIterator[bytes]:
             previous_text = ""
-            async for chunk in self.tokenizer_manager.generate_request(
-                gen_request, raw_request
-            ):
+            async for chunk in all_chunks():
                 text = chunk.get("text", "")
                 is_done = chunk.get("meta_info", {}).get("finish_reason") is not None
 
@@ -202,24 +261,26 @@ class OllamaServing:
                 )
             return empty_response
 
-        # Convert options to sampling params
-        sampling_params = self._convert_options_to_sampling_params(request.options)
+        try:
+            # Convert options to sampling params
+            sampling_params = self._convert_options_to_sampling_params(request.options)
 
-        # Create SGLang request
-        gen_request = GenerateReqInput(
-            text=prompt,
-            sampling_params=sampling_params,
-            stream=request.stream,
-        )
-
-        if request.stream:
-            return await self._stream_generate_response(
-                gen_request, raw_request, model_name
+            # Create SGLang request
+            gen_request = GenerateReqInput(
+                text=prompt,
+                sampling_params=sampling_params,
+                stream=request.stream,
             )
-        else:
+
+            if request.stream:
+                return await self._stream_generate_response(
+                    gen_request, raw_request, model_name
+                )
             return await self._generate_generate_response(
                 gen_request, raw_request, model_name
             )
+        except ValueError as e:
+            return _request_error(str(e))
 
     async def _generate_generate_response(
         self, gen_request: GenerateReqInput, raw_request: Request, model_name: str
@@ -251,12 +312,19 @@ class OllamaServing:
         self, gen_request: GenerateReqInput, raw_request: Request, model_name: str
     ) -> StreamingResponse:
         """Generate streaming generate response."""
+        chunks = self.tokenizer_manager.generate_request(gen_request, raw_request)
+        # A rejected request fails on its first chunk: await it before the 200
+        # starts, so the caller answers it as a 400 rather than an empty stream.
+        first = await chunks.__anext__()
+
+        async def all_chunks():
+            yield first
+            async for chunk in chunks:
+                yield chunk
 
         async def generate_stream() -> AsyncIterator[bytes]:
             previous_text = ""
-            async for chunk in self.tokenizer_manager.generate_request(
-                gen_request, raw_request
-            ):
+            async for chunk in all_chunks():
                 text = chunk.get("text", "")
                 is_done = chunk.get("meta_info", {}).get("finish_reason") is not None
 
