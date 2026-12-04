@@ -139,20 +139,52 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         cache = torch.cat((cos, sin), dim=-1)
         return cache
 
+    @staticmethod
+    def per_token_seq_lens(forward_batch, positions: torch.Tensor):
+        """Length of the sequence each token of the batch belongs to, or None
+        when the batch does not say. Tensor-only with static shapes, so it can
+        run inside a (slot- and token-padded) CUDA graph."""
+        if forward_batch is None:
+            return None
+        if forward_batch.forward_mode.is_decode():
+            return positions + 1
+        seq_lens = forward_batch.seq_lens
+        extend_seq_lens = forward_batch.extend_seq_lens
+        if (
+            not forward_batch.forward_mode.is_extend()
+            or seq_lens is None
+            or extend_seq_lens is None
+            or seq_lens.numel() != extend_seq_lens.numel()
+        ):
+            return None
+        # Request i owns tokens [ends[i-1], ends[i]); padded tail tokens fall
+        # back to the last slot.
+        ends = torch.cumsum(extend_seq_lens.to(positions.device).long(), dim=0)
+        token_idx = torch.arange(positions.numel(), device=positions.device)
+        req_idx = torch.bucketize(token_idx, ends, right=True)
+        req_idx = req_idx.clamp_(max=ends.numel() - 1)
+        return seq_lens.to(positions.device).index_select(0, req_idx)
+
     def forward(
         self,
         positions: torch.Tensor,
         query: torch.Tensor,
         key: torch.Tensor,
         offsets: Optional[torch.Tensor] = None,
+        seq_lens: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         query = query.unflatten(1, (-1, self.head_size))
         key = key.unflatten(1, (-1, self.head_size))
 
         k = self.original_max_position_embeddings
-        long_prompt_offset = (
-            torch.any(positions > k).float() * torch.full_like(positions, k)
-        ).long()
+        if seq_lens is not None:
+            # Per token: the long factors apply only to tokens of a sequence
+            # longer than the original context, whatever else is in the batch.
+            long_prompt_offset = (seq_lens > k).long() * k
+        else:
+            long_prompt_offset = (
+                torch.any(positions > k).float() * torch.full_like(positions, k)
+            ).long()
         idx = (
             torch.add(positions, long_prompt_offset)
             if long_prompt_offset is not None

@@ -248,10 +248,17 @@ class LlamaAttention(nn.Module):
             prefix=add_prefix("attn", prefix),
         )
 
-    def forward_prepare_native(self, positions, hidden_states):
+    def forward_prepare_native(self, positions, hidden_states, forward_batch=None):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q, k = self.rotary_emb(positions, q, k)
+        per_token_seq_lens = getattr(self.rotary_emb, "per_token_seq_lens", None)
+        if per_token_seq_lens is not None:
+            # LongRoPE (Phi-3.5, Phi-4-mini) switches factors per sequence.
+            q, k = self.rotary_emb(
+                positions, q, k, seq_lens=per_token_seq_lens(forward_batch, positions)
+            )
+        else:
+            q, k = self.rotary_emb(positions, q, k)
         return q, k, v
 
     def forward_prepare_npu(self, positions, hidden_states, forward_batch):
@@ -283,6 +290,7 @@ class LlamaAttention(nn.Module):
             q, k, v = self.forward_prepare_native(
                 positions=positions,
                 hidden_states=hidden_states,
+                forward_batch=forward_batch,
             )
         else:
             q, k, v = self.forward_prepare_npu(
