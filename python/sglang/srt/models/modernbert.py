@@ -144,7 +144,7 @@ class ModernBertSelfAttention(nn.Module):
             max_position_embeddings = config.max_position_embeddings
         else:
             rope_theta = local_rope_theta
-            max_position_embeddings = config.local_attention
+            max_position_embeddings = config.max_position_embeddings
 
         self.rotary_emb = get_rope(
             head_size=self.head_dim,

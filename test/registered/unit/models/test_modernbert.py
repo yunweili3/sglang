@@ -94,6 +94,28 @@ class TestModernBert(CustomTestCase):
         )
         check_layer_types_hybrid_swa_split(model=model, model_config=model_config)
 
+    def test_local_layers_rotate_every_position(self):
+        """A local layer limits what a token attends to, not how long the input
+        is: RoPE must cover every position, with the local theta. A table of
+        only `local_attention` rows gives all later tokens the same rotation."""
+        config = _tiny_config()
+        model = ModernBertModel(config)
+
+        for layer in model.encoder.layers:
+            attention = layer.attention
+            self.assertEqual(
+                attention.rotary_emb.max_position_embeddings,
+                config.max_position_embeddings,
+            )
+            self.assertEqual(
+                attention.rotary_emb.base,
+                config.rope_parameters[
+                    "full_attention"
+                    if attention.is_global_layer
+                    else "sliding_attention"
+                ]["rope_theta"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
