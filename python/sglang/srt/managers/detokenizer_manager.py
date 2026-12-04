@@ -39,6 +39,7 @@ from sglang.srt.managers.incremental_detokenize import (
     DetokenizeHeader,
     DetokenizeState,
     DetokenizeStateTable,
+    incomplete_byte_fallback_tail,
 )
 from sglang.srt.managers.io_struct import (
     BatchEmbeddingOutput,
@@ -347,6 +348,16 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 for read, skip, space in zip(read_ids, skip_list, space_list)
             ]
 
+        for i, s in enumerate(states):
+            if s is not None and recv_obj.finished_reasons[i] is not None:
+                read_texts[i] = self._repair_cut_byte_fallback_tail(
+                    read_ids[i],
+                    read_texts[i],
+                    min_len=len(surr_ids[i]),
+                    skip_special_tokens=skip_list[i],
+                    spaces_between_special_tokens=space_list[i],
+                )
+
         # Incremental decoding
         output_strs = []
         for i in range(bs):
@@ -367,6 +378,39 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             )
 
         return output_strs
+
+    def _repair_cut_byte_fallback_tail(
+        self,
+        read_ids: List[int],
+        read_text: str,
+        *,
+        min_len: int,
+        skip_special_tokens: bool,
+        spaces_between_special_tokens: bool,
+    ) -> str:
+        """A finished output's text when its last character was cut short.
+
+        A ByteFallback decoder turns a whole run of byte pieces into U+FFFD
+        when the run ends inside a character, so an output that stops (say at
+        max_new_tokens) inside an emoji would lose the complete emojis before
+        it too. Decode without the unfinished bytes instead, and give each of
+        them its U+FFFD, as decoding them alone does.
+        """
+        if not read_text.endswith("\ufffd"):
+            return read_text
+        try:
+            pieces = self.tokenizer.convert_ids_to_tokens(read_ids[-4:])
+        except Exception:
+            return read_text
+        cut = incomplete_byte_fallback_tail(pieces)
+        if cut == 0 or len(read_ids) - cut < min_len:
+            return read_text
+        text = self.tokenizer.decode(
+            read_ids[:-cut],
+            skip_special_tokens=skip_special_tokens,
+            spaces_between_special_tokens=spaces_between_special_tokens,
+        )
+        return text + "\ufffd" * cut
 
     @staticmethod
     def _b64_encode_per_request(

@@ -5,6 +5,7 @@ by rid, that turns each row's output ids into text."""
 from __future__ import annotations
 
 import logging
+import re
 from array import array
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
@@ -66,6 +67,42 @@ def find_printable_text(text: str):
     # which may change with the subsequent token -- there are probably smarter ways to do this!)
     else:
         return text[: text.rfind(" ") + 1]
+
+
+_BYTE_FALLBACK_PIECE = re.compile(r"<0x([0-9A-Fa-f]{2})>")
+
+
+def incomplete_byte_fallback_tail(pieces: List[object]) -> int:
+    """How many trailing byte-fallback pieces ("<0xF0>") hold an unfinished
+    UTF-8 character, or 0.
+
+    A ByteFallback decoder decodes a run of byte pieces as a whole: one
+    invalid byte turns every byte of the run into U+FFFD, the complete
+    characters before it included.
+    """
+    tail = []
+    for piece in reversed(pieces[-4:]):
+        m = _BYTE_FALLBACK_PIECE.fullmatch(piece) if isinstance(piece, str) else None
+        if m is None:
+            break
+        tail.append(int(m.group(1), 16))
+    tail.reverse()
+    # The last character starts at the last byte that is not a continuation.
+    for start in range(len(tail) - 1, -1, -1):
+        lead = tail[start]
+        if lead & 0xC0 == 0x80:
+            continue
+        if lead >= 0xF0:
+            need = 4
+        elif lead >= 0xE0:
+            need = 3
+        elif lead >= 0xC0:
+            need = 2
+        else:
+            need = 1
+        have = len(tail) - start
+        return have if have < need else 0
+    return 0
 
 
 class DetokenizeHeader(
