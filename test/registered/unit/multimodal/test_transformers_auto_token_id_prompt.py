@@ -22,6 +22,7 @@ class TestTransformersAutoTokenIdPrompt(CustomTestCase):
     def _run(self, prompt):
         processor = object.__new__(TransformersAutoMultimodalProcessor)
         processor._load_images = MagicMock(return_value=[object()])
+        processor.mm_tokens = SimpleNamespace(image_token=None)
         processor._processor = SimpleNamespace(
             tokenizer=SimpleNamespace(decode=lambda ids: f"decoded:{ids}")
         )
