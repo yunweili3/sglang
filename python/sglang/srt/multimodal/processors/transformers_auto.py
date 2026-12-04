@@ -114,7 +114,10 @@ class TransformersAutoMultimodalProcessor(BaseMultimodalProcessor):
         """
         kwargs = {}
         if images:
-            kwargs["images"] = images
+            # The images of one prompt are one multi-image sample. A flat list
+            # is read as one single-image sample per image, which e.g. makes
+            # LLaVA-OneVision tile every image at high resolution.
+            kwargs["images"] = [images] if len(images) > 1 else images
         if videos:
             kwargs["videos"] = videos
         return self._processor(text=text, return_tensors="pt", **kwargs)
@@ -131,10 +134,16 @@ class TransformersAutoMultimodalProcessor(BaseMultimodalProcessor):
             Modality.AUDIO: self.mm_tokens.audio_token_id,
         }
 
+        # Images per sample: the model packs the features of a multi-image
+        # sample differently (LLaVA-OneVision: base resolution only).
+        batch_num_images = processor_output.get("batch_num_images")
+
         for item in items:
             token_id = modality_to_token_id.get(item.modality)
             if token_id is not None:
                 item.offsets = self.get_mm_items_offset(input_ids, token_id)
+            if batch_num_images is not None and item.modality == Modality.IMAGE:
+                item.set("batch_num_images", batch_num_images)
 
         return items
 
