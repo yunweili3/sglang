@@ -104,6 +104,24 @@ class TransformersAutoMultimodalProcessor(BaseMultimodalProcessor):
             images.append(img)
         return images
 
+    def _check_image_placeholder_count(self, text, images) -> None:
+        """Reject a prompt whose image placeholders do not match the images.
+
+        Not every HF processor checks this: with fewer placeholders than images
+        the features outnumber the tokens and the model fails in the forward
+        pass, inside the scheduler. Prompts that do not use the processor's
+        image token as the placeholder (count 0) are left to the processor.
+        """
+        image_token = self.mm_tokens.image_token
+        if not images or not image_token or not isinstance(text, str):
+            return
+        num_placeholders = text.count(image_token)
+        if num_placeholders and num_placeholders != len(images):
+            raise ValueError(
+                f"The prompt has {num_placeholders} image placeholders "
+                f"for {len(images)} images."
+            )
+
     def _apply_hf_processor(self, text: str, images=None, videos=None):
         """Run the HF processor on text + media and return the full output.
 
@@ -216,6 +234,7 @@ class TransformersAutoMultimodalProcessor(BaseMultimodalProcessor):
 
         # Load raw media
         images = self._load_images(image_data)
+        self._check_image_placeholder_count(input_text, images)
         # TODO: video loading when needed
 
         # Apply HF processor — handles token expansion internally

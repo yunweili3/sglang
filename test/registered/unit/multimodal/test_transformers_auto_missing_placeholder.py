@@ -49,6 +49,23 @@ class TestTransformersAutoMissingPlaceholder(CustomTestCase):
 
         self.assertEqual(items[0].offsets, [(1, 2)])
 
+    def test_placeholder_count_must_match_the_images(self):
+        """Fewer placeholders than images also failed in the model forward."""
+        processor = self._make_processor()
+        processor.mm_tokens.image_token = "<image>"
+        images = [object(), object()]
+
+        with self.assertRaisesRegex(ValueError, "1 image placeholders for 2 images"):
+            processor._check_image_placeholder_count("<image>\nhi", images)
+        with self.assertRaisesRegex(ValueError, "3 image placeholders for 2 images"):
+            processor._check_image_placeholder_count("<image><image><image>", images)
+
+        processor._check_image_placeholder_count("<image> and <image>", images)
+        # Another placeholder string, token ids, or no images: not checked here.
+        processor._check_image_placeholder_count("<start_of_image> hi", images)
+        processor._check_image_placeholder_count([1, 2, 3], images)
+        processor._check_image_placeholder_count("<image>", [])
+
     def test_unknown_placeholder_id_is_left_alone(self):
         processor = self._make_processor(image_token_id=None)
         input_ids = torch.tensor([1, 2, 3])
