@@ -9,10 +9,7 @@ use axum::{
     Json, Router,
     extract::{State, rejection::JsonRejection},
     http::StatusCode,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, Sse},
-    },
+    response::{IntoResponse, Response, sse::Event},
     routing::post,
 };
 use futures::StreamExt;
@@ -21,6 +18,7 @@ use sglang_api_types::api::v1 as api;
 use super::app::AppState;
 use crate::api_server::anthropic::{Anthropic, AnthropicFailure, event_name};
 use crate::api_server::http::auth::DeclaredRoute;
+use crate::utils::response::sse_response;
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -63,14 +61,15 @@ async fn messages(
         };
     }
     match adapter(&state).messages_stream(request).await {
-        Ok(events) => Sse::new(events.map(|event| {
+        // `sse_response` names the UTF-8 charset, as Python's stream does; without
+        // it clients that default `text/*` to Latin-1 garble non-ASCII text.
+        Ok(events) => sse_response(events.map(|event| {
             Ok::<_, Infallible>(
                 Event::default()
                     .event(event_name(&event))
                     .data(serde_json::to_string(&event).expect("api event serializes")),
             )
-        }))
-        .into_response(),
+        })),
         Err(error) => failure(&error),
     }
 }
@@ -284,6 +283,31 @@ mod tests {
             // Python's thinking mode: the grammar waits for the channel to close.
             assert_eq!(*submitted.lock().unwrap(), [true], "{case}");
         }
+    }
+
+    /// The stream names its UTF-8 charset, as Python's does: a client that
+    /// defaults `text/*` to Latin-1 would otherwise garble non-ASCII text.
+    #[tokio::test]
+    async fn messages_stream_names_the_utf8_charset() {
+        let response = routes()
+            .with_state(answering_app_state())
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"model": "m", "max_tokens": 8, "stream": true, "messages": [{"role": "user", "content": "hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[CONTENT_TYPE],
+            "text/event-stream; charset=utf-8"
+        );
     }
 
     /// The streamed form is SSE with the event name on each frame, in the

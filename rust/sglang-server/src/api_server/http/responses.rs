@@ -15,10 +15,7 @@ use axum::{
     body::{Body, Bytes, to_bytes},
     extract::{Path, Request, State},
     http::{StatusCode, Uri, header},
-    response::{
-        IntoResponse, Response,
-        sse::{Event, Sse},
-    },
+    response::{IntoResponse, Response, sse::Event},
     routing::{get, post},
 };
 use futures::{Stream, StreamExt};
@@ -30,6 +27,7 @@ use tower::ServiceExt;
 use super::app::AppState;
 use crate::api_server::http::auth::DeclaredRoute;
 use crate::api_server::responses::{Responses, ResponsesFailure};
+use crate::utils::response::sse_response;
 
 /// The store-backed routes, mounted with the state router.
 pub(super) fn routes() -> Router<Arc<AppState>> {
@@ -151,10 +149,10 @@ async fn create(inner: Router, state: Arc<AppState>, request: Request) -> Respon
         };
     }
     let events = plan.events(sse_frames(response.into_body()));
-    let mut response = Sse::new(events.map(|(kind, payload)| {
+    // `sse_response` names the UTF-8 charset, as Python's stream does.
+    let mut response = sse_response(events.map(|(kind, payload)| {
         Ok::<_, Infallible>(Event::default().event(kind).data(payload.to_string()))
-    }))
-    .into_response();
+    }));
     response
         .headers_mut()
         .insert("cache-control", "no-cache".parse().expect("static header"));
@@ -362,6 +360,29 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), 1 << 16).await.unwrap())
                 .unwrap();
         assert_eq!(json["error"]["param"], "response_id");
+    }
+
+    /// The stream names its UTF-8 charset, as Python's does: a client that
+    /// defaults `text/*` to Latin-1 would otherwise garble non-ASCII text.
+    #[tokio::test]
+    async fn stream_names_the_utf8_charset() {
+        let response = app(answering_app_state())
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"input": "hi", "stream": true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[CONTENT_TYPE],
+            "text/event-stream; charset=utf-8"
+        );
+        assert_eq!(response.headers()["cache-control"], "no-cache");
     }
 
     /// A stream is Python's event sequence: created and in_progress, the
