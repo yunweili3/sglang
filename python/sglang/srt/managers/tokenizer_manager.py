@@ -339,6 +339,9 @@ class ReqState:
 
     dispatched: bool = False
     abort_sent: bool = False
+    # The request rid a parallel sample (n > 1) was generated for; its own rid
+    # is a fresh one the client never sees.
+    sample_of: Optional[str] = None
     # obj.input_ids was dropped after dispatch, so the request cannot be dumped.
     prompt_released: bool = False
     # Held at generate_request's pause gate; an abort_all leaves it to run
@@ -3040,6 +3043,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     tokenized_obj.rid = tmp_obj.regenerate_rid()
                     self._init_req_state(tmp_obj)
                     state = self.rid_to_state[tmp_obj.rid]
+                    state.sample_of = objs[i].rid
                     # Initial states own the references until every sample exists.
                     state.lora_released = True
                     request_states[tmp_obj.rid] = state
@@ -3123,6 +3127,27 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 return_exceptions=True,
             )
 
+    def _sub_request_rids(self, rid: str) -> List[str]:
+        """The tracked requests behind a client rid that is not tracked itself.
+
+        A batch that shares one rid runs as `<rid>_<i>`
+        (GenerateReqInput._normalize_rid), and each sample of n > 1 runs under a
+        generated rid.
+        """
+        prefix = f"{rid}_"
+
+        def stands_for(tracked: Optional[str]) -> bool:
+            return tracked is not None and (
+                tracked == rid
+                or (tracked.startswith(prefix) and tracked[len(prefix) :].isdecimal())
+            )
+
+        return [
+            tracked
+            for tracked, state in self.rid_to_state.items()
+            if stands_for(tracked) or stands_for(state.sample_of)
+        ]
+
     def abort_request(self, rid: str = "", abort_all: bool = False):
         # Empty rid would startswith-match every request on the scheduler.
         if not abort_all and not rid:
@@ -3135,6 +3160,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     return
                 state.abort_sent = True
             elif get_serving().tokenizer_worker_num == 1:
+                for sub_rid in self._sub_request_rids(rid):
+                    self.abort_request(sub_rid)
                 return
         req = AbortReq(rid=rid, abort_all=abort_all)
         try:

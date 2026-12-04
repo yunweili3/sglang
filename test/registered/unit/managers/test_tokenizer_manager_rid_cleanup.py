@@ -2104,6 +2104,50 @@ class TestAbortBeforeDispatch(CustomTestCase):
             tm._dispatch_to_scheduler.call_args_list[1].args[0], tokenized["held"]
         )
 
+    def test_abort_by_shared_rid_aborts_its_sub_requests(self):
+        # n > 1, or a batch with one rid, runs as `<rid>_<i>`.
+        tm = self._make_tm(self)
+        sub_rids = ["job_0", "job_1", "job_10"]
+        other_rids = ["job_x", "jobs_0", "job_1_0", "other"]
+        for rid in sub_rids + other_rids:
+            tm.rid_to_state[rid] = _make_req_state(rid)
+
+        tm.abort_request("job")
+        tm.abort_request("job")
+
+        sent = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
+        self.assertEqual([req.rid for req in sent], sub_rids)
+        self.assertFalse(any(req.abort_all for req in sent))
+        for rid in sub_rids:
+            self.assertTrue(tm.rid_to_state[rid].abort_sent)
+        for rid in other_rids:
+            self.assertFalse(tm.rid_to_state[rid].abort_sent)
+
+        tm._dispatch_to_scheduler.reset_mock()
+        tm.abort_request("unknown")
+        tm._dispatch_to_scheduler.assert_not_called()
+
+    def test_abort_by_request_rid_aborts_its_parallel_samples(self):
+        # Each sample of n > 1 runs under a generated rid.
+        tm = self._make_tm(self)
+        samples = {"s0": "job_0", "s1": "job_0", "s2": "job_1", "s3": "listed"}
+        others = {"s4": "jobs_0", "s5": None}
+        for rid, sample_of in {**samples, **others}.items():
+            tm.rid_to_state[rid] = _make_req_state(rid)
+            tm.rid_to_state[rid].sample_of = sample_of
+
+        def aborted_by(rid):
+            tm._dispatch_to_scheduler.reset_mock()
+            tm.abort_request(rid)
+            return [c.args[0].rid for c in tm._dispatch_to_scheduler.call_args_list]
+
+        self.assertEqual(aborted_by("job_1"), ["s2"])
+        self.assertEqual(aborted_by("job"), ["s0", "s1"])
+        self.assertEqual(aborted_by("listed"), ["s3"])
+        self.assertEqual(aborted_by("jo"), [])
+        for rid in others:
+            self.assertFalse(tm.rid_to_state[rid].abort_sent)
+
     def test_batch_dispatches_only_requests_not_aborted(self):
         tm = self._make_tm(self)
         kept, aborted = "batch_kept", "batch_aborted"
