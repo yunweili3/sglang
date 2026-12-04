@@ -51,7 +51,10 @@ def zero_pages(
     page_words = page_bytes // 8
     words = raw[: num_pages * page_bytes].view(torch.int64)
     grid = (m, triton.cdiv(page_words, _BLOCK))
-    _zero_pages_kernel[grid](words, pages.to(torch.int64), page_words, BLOCK=_BLOCK)
+    # The kernel reads the ids with unit stride; a strided view (e.g. every
+    # page_size-th token of a kv-row segment) must be packed first.
+    page_ids = pages.to(torch.int64).contiguous()
+    _zero_pages_kernel[grid](words, page_ids, page_words, BLOCK=_BLOCK)
 
 
 # Page-id slices start at any element offset and the frontier start moves with
@@ -124,11 +127,14 @@ def bind_zero_pages(
     page_words = page_bytes // 8
     words = raw[: num_pages * page_bytes].view(torch.int64)
     out = torch.empty(m, dtype=torch.int64, device=device) if pages is None else pages
+    # The kernel reads both id lists with unit stride: pack strided views (a
+    # no-op for the contiguous slices the allocator passes).
+    page_ids = out.contiguous()
     _bind_zero_pages_kernel[(m, triton.cdiv(page_words, _BLOCK))](
         words,
-        virtual_pages,
-        out,
-        out,
+        virtual_pages.contiguous(),
+        page_ids,
+        page_ids,
         v2p,
         p2v,
         0 if start_page is None else start_page,
