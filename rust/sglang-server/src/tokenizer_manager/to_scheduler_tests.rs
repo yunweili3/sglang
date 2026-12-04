@@ -1067,6 +1067,10 @@ fn admitted_request_keeps_registration() {
         "expected Register for rid 9",
     );
     assert!(
+        matches!(detok_rx.try_recv(), Ok(DetokMsg::SeedPrompt { rid, .. }) if rid.as_str() == "9"),
+        "expected the prompt seed for rid 9",
+    );
+    assert!(
         detok_rx.try_recv().is_err(),
         "admitted request must not be deregistered",
     );
@@ -1160,10 +1164,19 @@ fn tokenized_return_pushes_without_deregister() {
     drop(tm_tx);
     intake.run();
 
-    // Pushed to the channel; the shard sees nothing.
+    // Pushed to the channel; the shard only gets the prompt seed (Python's
+    // `prompt_tail_ids`), never a deregistration.
+    assert!(
+        matches!(
+            detok_rx.try_recv(),
+            Ok(DetokMsg::SeedPrompt { rid, prompt_tail })
+                if rid.as_str() == "15" && prompt_tail == [1, 2, 3]
+        ),
+        "a queued pool-return seeds its detok prompt",
+    );
     assert!(
         detok_rx.try_recv().is_err(),
-        "a queued pool-return must be pushed, not touch the shard",
+        "a queued pool-return must be pushed, not deregistered",
     );
 }
 

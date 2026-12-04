@@ -24,6 +24,10 @@ use crate::utils::{
     fsm::{Event, RequestState, ValidationOutcome},
 };
 
+/// Prompt ids the detokenizer decodes ahead of the output, as Python's
+/// `PROMPT_TAIL_LEN`.
+const DETOK_PROMPT_TAIL_LEN: usize = 5;
+
 /// Longest client-supplied rid accepted, in UTF-8 bytes. Namespaced caller IDs
 /// can exceed a UUID; keep their per-step wire and detokenizer-table cost bounded.
 pub(super) const MAX_RID_LEN: usize = 256;
@@ -345,11 +349,12 @@ impl Intake {
                 // how it was tokenized. `validate` runs too early — at `Received`
                 // a text request has no ids yet.
                 RequestState::PreSendValidating => {
-                    if let RequestKind::Generate(g) = &mut req.kind
-                        && let Err(e) = self.check_final_ids(g)
-                    {
-                        let _ = req.state.apply(Event::Error(e)); // → Failed
-                        continue;
+                    if let RequestKind::Generate(g) = &mut req.kind {
+                        if let Err(e) = self.check_final_ids(g) {
+                            let _ = req.state.apply(Event::Error(e)); // → Failed
+                            continue;
+                        }
+                        self.seed_detok_prompt(&req.rid, g);
                     }
                     let _ = req.state.apply(Event::PreSendValidated); // → Queued
                 }
@@ -427,6 +432,24 @@ impl Intake {
                 has_stop_strs,
             })
             .is_ok()
+    }
+
+    /// Send the final prompt's last ids to the request's detok shard, which decodes
+    /// the output after them (Python's `prompt_tail_ids`). Queued on the shard's
+    /// channel before the request reaches the scheduler, so ahead of its chunks.
+    fn seed_detok_prompt(&self, rid: &Rid, g: &GenerateRequest) {
+        let Some(ids) = &g.input_ids else {
+            return;
+        };
+        // In vocabulary: `check_final_ids` passed.
+        let prompt_tail = ids[ids.len().saturating_sub(DETOK_PROMPT_TAIL_LEN)..]
+            .iter()
+            .map(|&id| id as u32)
+            .collect();
+        let _ = self.senders.detok_for(rid).send(DetokMsg::SeedPrompt {
+            rid: rid.clone(),
+            prompt_tail,
+        });
     }
 
     /// Hand a `Detokenize` request to its owning detok shard — the stage that

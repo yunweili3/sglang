@@ -46,15 +46,48 @@ use crate::utils::{
 /// the request's last chunk, which also flushes any text held back.
 pub trait StreamDecoder: Send {
     fn step(&mut self, token_ids: &[i64], finish: bool) -> Result<String, Error>;
+
+    /// Decode the output after `prompt_tail`, the prompt's last ids, as Python's
+    /// detokenizer does. Only before the first `step`; a decoder whose tokens
+    /// carry their own spacing ignores it.
+    fn seed_prompt(&mut self, _prompt_tail: &[u32]) {}
 }
 
 /// Real decoder wrapping a dynamo-tokenizers `DecodeStream`.
 struct DynamoDecoder {
     stream: sglang_processor::dynamo_tokenizers::DecodeStream,
+    tokenizer: sglang_processor::dynamo_tokenizers::Tokenizer,
+    skip_special_tokens: bool,
+    stepped: bool,
+}
+
+impl DynamoDecoder {
+    fn new(
+        tokenizer: &sglang_processor::dynamo_tokenizers::Tokenizer,
+        skip_special_tokens: bool,
+    ) -> Self {
+        Self {
+            stream: tokenizer.decode_stream(&[], skip_special_tokens),
+            tokenizer: tokenizer.clone(),
+            skip_special_tokens,
+            stepped: false,
+        }
+    }
 }
 
 impl StreamDecoder for DynamoDecoder {
+    fn seed_prompt(&mut self, prompt_tail: &[u32]) {
+        // A SentencePiece decoder drops the leading space of the first token it
+        // decodes, so an output decoded without its prompt loses its first space.
+        if !self.stepped {
+            self.stream = self
+                .tokenizer
+                .decode_stream(prompt_tail, self.skip_special_tokens);
+        }
+    }
+
     fn step(&mut self, token_ids: &[i64], finish: bool) -> Result<String, Error> {
+        self.stepped = true;
         let mut out = String::new();
         for &id in token_ids {
             if let Some(chunk) = self
@@ -204,13 +237,12 @@ impl DetokenizerBackend {
         has_stop_strs: bool,
     ) -> Option<Box<dyn StreamDecoder>> {
         match self {
-            // NOTE: the stream is seeded with an empty prompt context, which is
-            // correct for the common case. Seeding with the prompt's trailing
-            // tokens (for perfect first-token spacing) would require Register to
-            // carry input_ids — deferred.
-            DetokenizerBackend::Dynamo(t) => Some(Box::new(DynamoDecoder {
-                stream: t.decode_stream(&[], skip_special_tokens),
-            })),
+            // Seeded with the prompt's last ids by `DetokMsg::SeedPrompt` once
+            // they are known; until then (and for requests without a prompt
+            // such as detokenize) the context is empty.
+            DetokenizerBackend::Dynamo(t) => {
+                Some(Box::new(DynamoDecoder::new(t, skip_special_tokens)))
+            }
             DetokenizerBackend::ByteLevel(_, tables) => Some(Box::new(ByteDecoder::new(
                 tables.clone(),
                 skip_special_tokens,
@@ -331,6 +363,11 @@ impl Runnable for DetokenizerWorker {
                             fsm: RequestState::Queued,
                         },
                     );
+                }
+                DetokMsg::SeedPrompt { rid, prompt_tail } => {
+                    if let Some(decoder) = table.get_mut(&rid).and_then(|st| st.decoder.as_mut()) {
+                        decoder.seed_prompt(&prompt_tail);
+                    }
                 }
                 // One decode step's chunks for this shard, batched by from-scheduler.
                 DetokMsg::Chunks(evs) => {
@@ -806,6 +843,40 @@ mod tests {
         }
     }
 
+    /// A SentencePiece (Metaspace) decoder drops the leading space of the first
+    /// token it decodes; seeded with the prompt's last ids, as Python's
+    /// `prompt_tail_ids`, the output keeps it. A seed after the first step is
+    /// ignored.
+    #[test]
+    fn dynamo_output_keeps_its_first_space_after_the_prompt() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/metaspace_tokenizer.json"
+        );
+        let backend = DetokenizerBackend::Dynamo(
+            sglang_processor::dynamo_tokenizers::Tokenizer::from_file(path).unwrap(),
+        );
+        // "The capital is" -> " Paris."
+        let prompt = [1, 2, 3];
+        let output = [4, 5];
+        let decode = |seed: Option<&[u32]>, seed_after_step: bool| {
+            let mut decoder = backend.new_decoder(true, false).unwrap();
+            if let Some(seed) = seed.filter(|_| !seed_after_step) {
+                decoder.seed_prompt(seed);
+            }
+            let mut text = decoder.step(&output[..1], false).unwrap();
+            if let Some(seed) = seed.filter(|_| seed_after_step) {
+                decoder.seed_prompt(seed);
+            }
+            text.push_str(&decoder.step(&output[1..], true).unwrap());
+            text
+        };
+        assert_eq!(decode(Some(&prompt), false), " Paris.");
+        assert_eq!(decode(Some(&prompt[2..]), false), " Paris.");
+        assert_eq!(decode(None, false), "Paris.");
+        assert_eq!(decode(Some(&prompt), true), "Paris.");
+    }
+
     /// Each request decodes with its own `skip_special_tokens`, across chunk
     /// boundaries, and a matched stop token is still trimmed from the text when
     /// special tokens are kept (Python decodes `decode_ids` less the matched
@@ -1053,9 +1124,7 @@ mod tests {
     fn byte_level_sends_complete_text_before_a_cut_character_without_stop_strings() {
         let (backend, fixture) = byte_level_backend("no-stop-prefix");
         let ids = [i64::from(byte_id(b'A')), i64::from(byte_id(0xC3))];
-        let mut dynamo = DynamoDecoder {
-            stream: fixture.tokenizer.decode_stream(&[], false),
-        };
+        let mut dynamo = DynamoDecoder::new(&fixture.tokenizer, false);
         assert_eq!(dynamo.step(&ids, false).unwrap(), "A");
         let mut decoder = backend.new_decoder(false, false).unwrap();
         assert_eq!(decoder.step(&ids, false).unwrap(), "A");

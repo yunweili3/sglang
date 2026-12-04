@@ -26,6 +26,12 @@ pub enum DetokMsg {
         /// a chunk that ends inside a character (see `ByteDecoder`).
         has_stop_strs: bool,
     },
+    /// The last ids of a generate request's final prompt, sent once they are known
+    /// (after `Register`, before the request reaches the scheduler, so ahead of its
+    /// first chunk on this channel). The decoder decodes the output after them, as
+    /// Python's `prompt_tail_ids`: a SentencePiece tokenizer keeps the first output
+    /// token's leading space.
+    SeedPrompt { rid: Rid, prompt_tail: Vec<u32> },
     /// One decode step's chunks for *this shard*. Batched because `from-scheduler` blocks
     /// per send.
     Chunks(Vec<ChunkEvent>),

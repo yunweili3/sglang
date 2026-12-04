@@ -1,0 +1,17 @@
+{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [
+    {"id": 0, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+  ],
+  "normalizer": null,
+  "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": true},
+  "post_processor": null,
+  "decoder": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": true},
+  "model": {
+    "type": "WordLevel",
+    "vocab": {"<unk>": 0, "▁The": 1, "▁capital": 2, "▁is": 3, "▁Paris": 4, ".": 5},
+    "unk_token": "<unk>"
+  }
+}
