@@ -414,14 +414,26 @@ class PenaltyRows:
             self._logit_penalties = self._build_logit_penalties()
         return self._logit_penalties
 
-    def stops_blocked_by_min_new_tokens(self) -> Optional[torch.Tensor]:
-        """[batch_size, vocab] bool, the stop tokens min_new_tokens blocks this
-        step; None when no row uses min_new_tokens."""
+    def min_new_tokens_stops(self, rows_per_request: int = 1) -> Optional[torch.Tensor]:
+        """[batch_size * rows_per_request, vocab] bool, the stop tokens of the
+        rows whose request sets min_new_tokens; None when no request does."""
         if not self.kinds & _MIN_NEW_TOKENS:
             return None
-        additive, _ = self.logit_penalties()
-        # Only the min_new_tokens penalty adds -inf.
-        return None if additive is None else additive == float("-inf")
+        tables = self.pool.live_tables()
+        if tables is None:
+            # Every request of the step has exited.
+            return None
+        vocab_size = self.pool.vocab_size
+        stop_token_ids = tables.stop_token_ids[self.penalty_indices]
+        stops = torch.zeros(
+            (stop_token_ids.shape[0], vocab_size + 1),
+            dtype=torch.bool,
+            device=stop_token_ids.device,
+        ).scatter_(1, stop_token_ids, True)[:, :vocab_size]
+        stops = self._to_batch(stops, False)
+        if rows_per_request > 1:
+            stops = stops.repeat_interleave(rows_per_request, dim=0)
+        return stops
 
     def apply(self, logits: torch.Tensor) -> None:
         additive, scaling = self.logit_penalties()

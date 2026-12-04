@@ -99,7 +99,7 @@ class TestMinNewTokens(CustomTestCase):
         penalties.apply(logits)
         grammar_mask.apply(logits)
         self.assertTrue(torch.isinf(logits[0]).all())
-        _unblock_stops_at_grammar_end(logits, penalties, grammar_mask)
+        _unblock_stops_at_grammar_end(logits, penalties, grammar_mask, 1)
 
         sampleable = torch.isfinite(logits)
         self.assertEqual(sampleable[0].nonzero().flatten().tolist(), [stop])

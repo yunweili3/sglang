@@ -337,18 +337,21 @@ def _adjust_before_watermark(
         observer.before_grammar(logits, sampling_info) if observer is not None else None
     )
     if rows is None:
-        step_grammar_mask = apply_grammar_mask(logits, sampling_info)
-        if step_grammar_mask is not None and penalties is not None:
-            _unblock_stops_at_grammar_end(logits, penalties, step_grammar_mask)
+        grammar_mask = apply_grammar_mask(logits, sampling_info)
     elif grammar_mask is not None:
         grammar_mask.apply(logits)
     rows_per_request = 1 if rows is None else rows.width
+    if grammar_mask is not None and penalties is not None:
+        _unblock_stops_at_grammar_end(logits, penalties, grammar_mask, rows_per_request)
     apply_logit_bias(logits, sampling_info, rows_per_request=rows_per_request)
     return observer_state
 
 
 def _unblock_stops_at_grammar_end(
-    logits: torch.Tensor, penalties: PenaltyRows, grammar_mask: GrammarMask
+    logits: torch.Tensor,
+    penalties: PenaltyRows,
+    grammar_mask: GrammarMask,
+    rows_per_request: int,
 ) -> None:
     """Let a completed grammar end the request before min_new_tokens.
 
@@ -358,11 +361,11 @@ def _unblock_stops_at_grammar_end(
     row gets back the stop tokens the grammar allows. Runs after the penalty
     and the grammar mask, in place, without a host sync.
     """
-    blocked = penalties.stops_blocked_by_min_new_tokens()
-    if blocked is None:
+    stops = penalties.min_new_tokens_stops(rows_per_request)
+    if stops is None:
         return
     no_token_left = (logits == float("-inf")).all(dim=1, keepdim=True)
-    logits.masked_fill_(no_token_left & blocked, 0.0)
+    logits.masked_fill_(no_token_left & stops, 0.0)
     grammar_mask.apply(logits)
 
 
