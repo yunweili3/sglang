@@ -54,6 +54,17 @@ pub(super) fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> 
         if !g.has_multimodal() {
             validate_input_ids(g, vocab_size)?;
         }
+        // Python `_validate_top_logprobs_num`: a count outside [0, vocab_size]
+        // corrupts the batch or fails `torch.topk` past the vocabulary, which
+        // kills the scheduler.
+        if g.return_logprob
+            && u64::try_from(g.top_logprobs_num).map_or(true, |num| num > vocab_size)
+        {
+            return Err(Error::Validation(format!(
+                "top_logprobs must be an integer in [0, {vocab_size}], got {}.",
+                g.top_logprobs_num
+            )));
+        }
         if let Some(ids) = &g.token_ids_logprob {
             for &id in ids {
                 if id < 0 || id as u64 >= vocab_size {

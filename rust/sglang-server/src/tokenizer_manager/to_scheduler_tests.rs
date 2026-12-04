@@ -1032,6 +1032,34 @@ fn negative_and_logprob_token_ids_rejected() {
     }
 }
 
+/// Python's `_validate_top_logprobs_num`: with logprobs requested the count
+/// must be in [0, vocab_size]; without `return_logprob` it is not looked at.
+#[test]
+fn top_logprobs_num_outside_the_vocabulary_is_rejected() {
+    let vocab_size = test_limits().vocab_size;
+    let check = |return_logprob: bool, top_logprobs_num: i64| {
+        let mut req = generate_req(26, SamplingParams::default());
+        if let RequestKind::Generate(g) = &mut req.kind {
+            g.return_logprob = return_logprob;
+            g.top_logprobs_num = top_logprobs_num;
+        }
+        validate(&mut req, &test_limits())
+    };
+    let over = i64::try_from(vocab_size).unwrap() + 1;
+    for bad in [-1, over] {
+        match check(true, bad) {
+            Err(Error::Validation(message)) => assert_eq!(
+                message,
+                format!("top_logprobs must be an integer in [0, {vocab_size}], got {bad}.")
+            ),
+            other => panic!("expected a validation error for {bad}, got {other:?}"),
+        }
+    }
+    assert!(check(true, 0).is_ok());
+    assert!(check(true, i64::try_from(vocab_size).unwrap()).is_ok());
+    assert!(check(false, -1).is_ok());
+}
+
 #[test]
 fn multimodal_sentinel_is_validated_after_expansion() {
     let mut req = generate_req(24, SamplingParams::default());
