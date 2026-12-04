@@ -4916,6 +4916,12 @@ class Scheduler(
 
         return res
 
+    def _borrows_session_row(self, req: Req) -> bool:
+        """Whether ``req`` is a streaming-session turn that will run on the row
+        its session keeps parked between turns, so it needs no free row."""
+        session = getattr(self.tree_cache, "session", None)
+        return session is not None and session.will_lend_record(req)
+
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
         if self.prefill_delayer:
@@ -5083,6 +5089,14 @@ class Scheduler(
                 num_allocatable_reqs = self.get_num_allocatable_reqs(
                     running_bs, running_batch=running_batch
                 )
+        if num_allocatable_reqs <= 0 and any(
+            self._borrows_session_row(req) for req in self.waiting_queue
+        ):
+            # A waiting streaming-session turn brings its own (parked) row, so
+            # the pass must go on even when idle sessions hold every row.
+            num_allocatable_reqs = self.get_num_allocatable_reqs(
+                running_bs, running_batch=running_batch, num_held_rows=1
+            )
 
         # A chunked request skips this check: it keeps its req_to_token row across
         # chunks, and under PP it (or a dllm request) may finish in another
@@ -5240,6 +5254,11 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
+        # A streaming-session turn runs on the row its session parked, so one
+        # can be admitted behind requests that find no free row.
+        session_turn_waiting = any(
+            self._borrows_session_row(r) for r in self.waiting_queue
+        )
         for req in candidates:
             if bounded_active and not self.policy.allows_admission(req):
                 break
@@ -5275,13 +5294,19 @@ class Scheduler(
                 req.beam_group.beam_width if req.beam_group is not None else None
             )
             num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
+            borrows_row = self._borrows_session_row(req)
             if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
                 running_bs,
                 candidate_beam_width,
                 running_batch=running_batch,
-                num_held_rows=num_held_rows,
+                num_held_rows=num_held_rows + borrows_row,
                 admitted_reqs=adder.can_run_list,
             ):
+                if session_turn_waiting and not borrows_row:
+                    # No free row for this request; a session turn needs none.
+                    if bounded_active:
+                        self.policy.mark_admission_skipped(req)
+                    continue
                 running_batch.batch_is_full = True
 
             if running_batch.batch_is_full:

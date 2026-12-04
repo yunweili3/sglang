@@ -223,6 +223,48 @@ class TestHeldRowAdmission(CustomTestCase):
         self.assertIs(s.chunked_req, parked)
         self.assertEqual(list(s.waiting_queue), [waiting])
 
+    def test_session_turn_runs_on_its_parked_row_when_no_row_is_free(self):
+        """Idle streaming sessions hold every row: a waiting turn of one of them
+        needs no free row, also behind a request that waits for one."""
+        plain = _Req(holds_row=False, rid="plain")
+        turn = _Req(holds_row=False, rid="turn")
+        s = self._scheduler([], _Req(holds_row=True), [plain, turn])
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        s.req_to_token_pool = SimpleNamespace(available_size=lambda: 0)
+        s.tree_cache.session = SimpleNamespace(will_lend_record=lambda req: req is turn)
+        running_batch = ScheduleBatch(reqs=[])
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None, running_batch=running_batch
+                )
+        self.assertEqual(built.exception.args[0], [turn])
+        self.assertFalse(running_batch.batch_is_full)
+
+    def test_no_request_is_admitted_when_no_row_is_free(self):
+        plain = _Req(holds_row=False, rid="plain")
+        s = self._scheduler([], _Req(holds_row=True), [plain])
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        s.req_to_token_pool = SimpleNamespace(available_size=lambda: 0)
+        s.tree_cache.session = SimpleNamespace(will_lend_record=lambda req: False)
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            new_batch, _ = s._get_new_batch_prefill_raw(
+                prefill_delayer_single_pass=None, running_batch=ScheduleBatch(reqs=[])
+            )
+        self.assertIsNone(new_batch)
+        self.assertEqual(list(s.waiting_queue), [plain])
+
     def _build_batch(self, s, running_batch, chunk_continues):
         adders = []
 
