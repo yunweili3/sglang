@@ -33,11 +33,11 @@ from sglang.srt.layers.pooler import EmbeddingPoolerOutput, Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import add_prefix
 
 
 class ModernBertEmbeddings(nn.Module):
@@ -168,7 +168,10 @@ class ModernBertSelfAttention(nn.Module):
             scaling=self.scaling,
             num_kv_heads=self.num_kv_heads,
             layer_id=layer_id,
-            sliding_window_size=-1,
+            # Local layers run their symmetric window in _forward_local_attention;
+            # declaring it here keeps this layer consistent with the config's
+            # layer_types (see check_layer_types_hybrid_swa_split).
+            sliding_window_size=self.local_attention_window,
             attn_type=AttentionType.ENCODER_ONLY,
             quant_config=quant_config,
             prefix=add_prefix("attn", prefix),
