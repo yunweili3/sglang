@@ -775,7 +775,13 @@ class StreamExecutor:
             self.set_var(reasoning_name, reasoning)
             # the variable is ready to be used
             self.variable_event[reasoning_name].set()
-            self.text_ = self.text_[: self.cur_role_begin_pos] + normal_text
+            # Replace the generated text only: text before it (a prompt, a
+            # prefix in the same role, an earlier turn) must stay.
+            pos = self.text_.rfind(cur_text)
+            if pos != -1:
+                self.text_ = (
+                    self.text_[:pos] + normal_text + self.text_[pos + len(cur_text) :]
+                )
         elif isinstance(other, SglExprList):
             for x in other.expr_list:
                 self._execute_separate_reasoning(

@@ -19,7 +19,9 @@ import httpx
 import sglang as sgl
 from sglang.lang.backend import openai as openai_backend
 from sglang.lang.backend.anthropic import Anthropic
+from sglang.lang.backend.base_backend import BaseBackend
 from sglang.lang.backend.runtime_endpoint import Runtime, RuntimeEndpoint
+from sglang.lang.chat_template import get_chat_template
 from sglang.lang.interpreter import StreamExecutor
 from sglang.lang.ir import SglSamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -290,6 +292,75 @@ class TestAnthropicBackendSystemMessage(CustomTestCase):
         self.assertEqual("".join(text for text, _ in pieces), "hi")
         self.assertEqual(self.calls[0]["system"], "be brief")
         self.assertEqual(executor.messages()[0], self.SYSTEM)
+
+
+class _ThinkingBackend(BaseBackend):
+    """Every generation is a reasoning block followed by an answer."""
+
+    def __init__(self):
+        super().__init__()
+        self.chat_template = get_chat_template("chatml")
+        self.num_calls = 0
+
+    def get_model_name(self):
+        return "stub-model"
+
+    def get_chat_template(self):
+        return self.chat_template
+
+    def generate(self, s, sampling_params):
+        self.num_calls += 1
+        return f"<think>why{self.num_calls}</think>answer{self.num_calls}", {}
+
+
+class TestSeparateReasoningText(CustomTestCase):
+    """separate_reasoning replaces the generated text and nothing else."""
+
+    @staticmethod
+    def _separated(name):
+        return sgl.separate_reasoning(sgl.gen(name), model_type="deepseek-r1")
+
+    def test_completion_prompt_is_kept_and_the_answer_appears_once(self):
+        @sgl.function
+        def program(s):
+            s += "Q: 1+1?\nA: " + self._separated("a")
+
+        state = program.run(backend=_ThinkingBackend())
+
+        self.assertEqual(state.text(), "Q: 1+1?\nA: answer1")
+        self.assertEqual(state["a"], "answer1")
+        self.assertEqual(state["a_reasoning_content"], "why1")
+
+    def test_text_before_the_generation_in_a_role_is_kept(self):
+        @sgl.function
+        def program(s):
+            s += sgl.user("1+1?")
+            s += sgl.assistant(
+                "Sure. " + self._separated("a") + " and " + self._separated("b")
+            )
+
+        state = program.run(backend=_ThinkingBackend())
+
+        self.assertEqual(
+            state.messages()[-1],
+            {"role": "assistant", "content": "Sure. answer1 and answer2"},
+        )
+
+    def test_an_earlier_turn_is_kept_outside_a_role(self):
+        @sgl.function
+        def program(s):
+            s += sgl.user("1+1?")
+            s += sgl.assistant(sgl.gen("x"))
+            s += "Tail: " + self._separated("a")
+
+        state = program.run(backend=_ThinkingBackend())
+
+        self.assertTrue(
+            state.text().endswith(
+                "<think>why1</think>answer1<|im_end|>\nTail: answer2"
+            ),
+            state.text(),
+        )
 
 
 if __name__ == "__main__":
