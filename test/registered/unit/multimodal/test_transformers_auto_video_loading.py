@@ -29,6 +29,7 @@ class TestTransformersAutoVideoLoading(CustomTestCase):
     def _make_processor(self):
         processor = object.__new__(TransformersAutoMultimodalProcessor)
         processor._load_images = MagicMock(return_value=[])
+        processor.mm_tokens = SimpleNamespace(image_token=None)
         return processor
 
     def test_hf_processor_gets_a_local_copy_not_the_client_string(self):
