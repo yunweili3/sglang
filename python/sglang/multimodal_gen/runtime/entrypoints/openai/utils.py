@@ -73,6 +73,20 @@ def _validate_positive_int(kwargs: dict[str, Any], name: str) -> None:
         raise _bad_request(f"{name} must be positive")
 
 
+def _validate_seed_list_length(kwargs: dict[str, Any]) -> None:
+    """A request has one prompt, so a seed list carries one seed per output."""
+    seed = kwargs.get("seed")
+    if not isinstance(seed, list) or not seed:
+        return
+    num_outputs = kwargs.get("num_outputs_per_prompt")
+    num_outputs = 1 if num_outputs is None else int(num_outputs)
+    if len(seed) != num_outputs:
+        raise _bad_request(
+            f"seed list length must match the number of outputs ({num_outputs}), "
+            f"got {len(seed)}"
+        )
+
+
 def flatten_extra_params(payload: Any) -> dict[str, Any]:
     """Promote vLLM-Omni-style extra_params into regular request fields."""
     if not isinstance(payload, dict):
@@ -414,6 +428,7 @@ def build_sampling_params(request_id: str, **kwargs) -> SamplingParams:
         "num_outputs_per_prompt",
     ):
         _validate_positive_int(kwargs, name)
+    _validate_seed_list_length(kwargs)
 
     # filter out None values to let SamplingParams defaults apply
     kwargs = {k: v for k, v in kwargs.items() if v is not None}

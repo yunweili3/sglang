@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 import torch
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
@@ -311,6 +311,62 @@ def test_validate_positive_int_rejects_non_positive_sampling_fields():
         assert "num_frames must be positive" in exc.detail
     else:
         raise AssertionError("expected bad request")
+
+
+@pytest.mark.parametrize(
+    "request_fields, expected_detail",
+    [
+        ({"seed": [1, 2]}, "number of outputs (1), got 2"),
+        ({"seed": [1, 2], "num_outputs_per_prompt": 1}, "number of outputs (1), got 2"),
+        ({"seed": [1], "num_outputs_per_prompt": 2}, "number of outputs (2), got 1"),
+        (
+            {"seed": [1, 2, 3], "num_outputs_per_prompt": 2},
+            "number of outputs (2), got 3",
+        ),
+    ],
+)
+def test_build_sampling_params_rejects_seed_list_of_wrong_length(
+    monkeypatch, request_fields, expected_detail
+):
+    # The pipeline only checks this while executing, which surfaces as a 500.
+    server_args = SimpleNamespace(model_path="zai-org/GLM-Image")
+    monkeypatch.setattr(openai_utils, "get_global_server_args", lambda: server_args)
+    monkeypatch.setattr(
+        SamplingParams,
+        "from_user_sampling_params_args",
+        lambda **kwargs: SimpleNamespace(**kwargs),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        build_sampling_params("request-id", **request_fields)
+
+    assert exc_info.value.status_code == 400
+    assert expected_detail in exc_info.value.detail
+
+
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        {"seed": 7, "num_outputs_per_prompt": 2},
+        {"seed": [7]},
+        {"seed": [7, 8], "num_outputs_per_prompt": 2},
+        {"num_outputs_per_prompt": 2},
+    ],
+)
+def test_build_sampling_params_accepts_seed_matching_outputs(
+    monkeypatch, request_fields
+):
+    server_args = SimpleNamespace(model_path="zai-org/GLM-Image")
+    monkeypatch.setattr(openai_utils, "get_global_server_args", lambda: server_args)
+    monkeypatch.setattr(
+        SamplingParams,
+        "from_user_sampling_params_args",
+        lambda **kwargs: SimpleNamespace(**kwargs),
+    )
+
+    sampling_params = build_sampling_params("request-id", **request_fields)
+
+    assert getattr(sampling_params, "seed", None) == request_fields.get("seed")
 
 
 def test_build_sampling_params_resolves_size_and_explicit_dimensions(monkeypatch):
