@@ -1792,6 +1792,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Validate Matryoshka embeddings
         if isinstance(obj, EmbeddingReqInput):
             self._validate_for_matryoshka_dim(obj)
+            # User token ids index the embedding table: one past the vocabulary
+            # is a device-side assert that kills the server, and a negative one
+            # wraps silently. Multimodal prompts carry placeholder ids.
+            if obj.input_ids is not None and not is_multimodal:
+                self._validate_embedding_input_ids(input_ids)
 
         self._validate_token_indices_to_pool(obj, input_ids)
 
@@ -1923,6 +1928,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError(
                 f"Provided dimensions are greater than max embedding dimension: {self.model_config.hidden_size}"
             )
+
+    def _validate_embedding_input_ids(self, input_ids: Optional[List[int]]) -> None:
+        vocab_size = self.model_config.token_id_vocab_size
+        for token_id in input_ids or []:
+            if type(token_id) is not int or not 0 <= token_id < vocab_size:
+                raise ValueError(
+                    f"input_ids contains an out-of-vocabulary token id {token_id}; "
+                    f"valid range is [0, {vocab_size})."
+                )
 
     def _validate_token_ids_logprob_rows(self, obj: GenerateReqInput) -> None:
         rows = obj.token_ids_logprob_rows
